@@ -440,7 +440,7 @@ fn parse_dir_mixed_with_irrelevant_files_reports_errors() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ---------- 旧格式语料补充（对照表 §1 的缺口）：钉住现有行为 ----------
+// ---------- 旧格式语料补充（对照表 §1 的缺口）----------
 
 #[test]
 fn old_format_infrared_variant() {
@@ -474,7 +474,7 @@ fn old_format_infrared_variant() {
 
 #[test]
 fn old_format_fewer_spectra_sheets_than_bands() {
-    // 只有 3 个光谱 sheet：器件清单取自光谱 sheet，所以只有 3 个器件，且只读前 3 个列块
+    // 只有 3 个光谱 sheet：器件清单来自 8 个列块。前 3 个器件带光谱，后 5 个光谱为空并给出提示（对照表 D13）
     let dir = unique_temp_dir("old_few");
     let devices: Vec<OldDeviceSpec> = (0..8)
         .map(|d| OldDeviceSpec {
@@ -486,17 +486,25 @@ fn old_format_fewer_spectra_sheets_than_bands() {
         .collect();
     let path = write_old_format_ex(&dir, "few", &devices, None, OldVariant { infrared: false, sheet_count: 3 });
 
-    let (chip, _) = parse_file(&path).unwrap();
-    assert_eq!(chip.devices.len(), 3);
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert_eq!(warning.as_deref(), Some("few 光谱数据缺失"));
+    let names: Vec<&str> = chip.devices.iter().map(|d| d.as_ref().unwrap().name.as_str()).collect();
+    assert_eq!(names, ["A@few", "B@few", "C@few", "D@few", "E@few", "F@few", "G@few", "H@few"]);
     let d2 = chip.devices[2].as_ref().unwrap();
-    assert_eq!(d2.name, "C@few");
-    assert_eq!(d2.u, vec![2.0, 3.0, 4.0]); // 第 3 个列块，而不是末尾的列块
+    assert_eq!(d2.u, vec![2.0, 3.0, 4.0]); // 第 3 个列块
+    assert_eq!(d2.wavelength, vec![500.0, 501.0, 502.0, 503.0]);
+    // 没有光谱 sheet 的器件：性能数据照常，光谱与同芯片其他器件等长、补 0
+    let d7 = chip.devices[7].as_ref().unwrap();
+    assert_eq!(d7.u, vec![7.0, 8.0, 9.0]);
+    assert_eq!(d7.max_lumi, 20.0);
+    assert_eq!(d7.wavelength, vec![0.0; 4]);
+    assert_eq!(d7.spectra.len(), 3);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn old_format_more_spectra_sheets_than_bands() {
-    // 10 个光谱 sheet：多出的两个器件没有列块，数据全零，被空器件过滤掉
+    // 10 个光谱 sheet：器件清单只有 8 个列块，多出的 sheet 不产生器件
     let dir = unique_temp_dir("old_many");
     let devices: Vec<OldDeviceSpec> = (0..8)
         .map(|d| OldDeviceSpec {
@@ -508,10 +516,10 @@ fn old_format_more_spectra_sheets_than_bands() {
         .collect();
     let path = write_old_format_ex(&dir, "many", &devices, None, OldVariant { infrared: false, sheet_count: 10 });
 
-    let (chip, _) = parse_file(&path).unwrap();
-    assert_eq!(chip.devices.len(), 10);
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert!(warning.is_none());
+    assert_eq!(chip.devices.len(), 8);
     assert_eq!(chip.devices[7].as_ref().unwrap().name, "H@many");
-    assert!(chip.devices[..8].iter().all(|d| d.is_some()));
-    assert!(chip.devices[8..].iter().all(|d| d.is_none()));
+    assert!(chip.devices.iter().all(|d| d.is_some()));
     std::fs::remove_dir_all(&dir).ok();
 }

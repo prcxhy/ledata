@@ -75,9 +75,56 @@ pub fn digit_at(text: &str, index: usize) -> Option<usize> {
     text.chars().nth(index)?.to_digit(10).map(|d| d as usize)
 }
 
-/// 按名称模板生成器件名：`{text}` 是处理后的剩余文本，`{chip}` 是芯片名
-pub fn render_name(template: &str, text: &str, chip: &str) -> String {
-    template.replace("{text}", text).replace("{chip}", chip)
+/// 按名称模板生成器件名。占位符只认三个：`{text}` 处理后的来源文本、`{tag}` 槽位标签、`{chip}` 芯片名。
+/// 单趟替换，替换进去的内容不会再被当成占位符；不认识的占位符原样保留（配置校验会拦下）。
+pub fn render_name(template: &str, text: &str, tag: &str, chip: &str) -> String {
+    let mut out = String::with_capacity(template.len() + text.len() + tag.len() + chip.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('}').map(|offset| start + offset) else {
+            // 没有闭合的花括号：剩余部分原样输出
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        match &rest[start + 1..end] {
+            "text" => out.push_str(text),
+            "tag" => out.push_str(tag),
+            "chip" => out.push_str(chip),
+            _ => out.push_str(&rest[start..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 模板里第一个不认识的占位符（连花括号一起返回）；都认识时返回 None
+pub fn unknown_placeholder(template: &str) -> Option<&str> {
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let end = rest[start..].find('}').map(|offset| start + offset)?;
+        if !matches!(&rest[start + 1..end], "text" | "tag" | "chip") {
+            return Some(&rest[start..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    None
+}
+
+/// 槽位序号（从 0 起）转字母标签：0 → A，25 → Z，26 → AA
+pub fn slot_letters(index: usize) -> String {
+    let mut out = Vec::new();
+    let mut n = index;
+    loop {
+        out.push(b'A' + (n % 26) as u8);
+        if n < 26 {
+            break;
+        }
+        n = n / 26 - 1;
+    }
+    out.reverse();
+    String::from_utf8(out).expect("字母标签只含 ASCII")
 }
 
 /// 窗口 [起, 止)：数据不足时取到末尾
@@ -136,7 +183,25 @@ mod tests {
         assert_eq!(digit_at("12", 0), Some(1));
         assert_eq!(digit_at("A1", 0), None);
         assert_eq!(digit_at("1", 3), None);
-        assert_eq!(render_name("S{text}@{chip}", "7", "c1"), "S7@c1");
+        assert_eq!(render_name("S{text}@{chip}", "7", "A", "c1"), "S7@c1");
+    }
+
+    #[test]
+    fn name_template_and_slot_letters() {
+        assert_eq!(render_name("{tag}@{chip}", "", "B", "c1"), "B@c1");
+        // 替换进去的内容不会再被当成占位符；不认识的占位符原样保留
+        assert_eq!(render_name("{text}", "{chip}", "A", "c1"), "{chip}");
+        assert_eq!(render_name("{nope}", "x", "A", "c1"), "{nope}");
+        assert_eq!(render_name("a{b", "x", "A", "c1"), "a{b");
+        assert_eq!(unknown_placeholder("{text}@{chip}"), None);
+        assert_eq!(unknown_placeholder("{tag}-{site}"), Some("{site}"));
+        // 与电子表格列名相同
+        assert_eq!(slot_letters(0), "A");
+        assert_eq!(slot_letters(25), "Z");
+        assert_eq!(slot_letters(26), "AA");
+        assert_eq!(slot_letters(27), "AB");
+        assert_eq!(slot_letters(52), "BA");
+        assert_eq!(slot_letters(702), "AAA");
     }
 
     #[test]

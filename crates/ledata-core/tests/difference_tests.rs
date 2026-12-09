@@ -331,19 +331,51 @@ fn d9_workbook_without_sheets_fails() {
     fs::remove_dir_all(&dir).ok();
 }
 
-/// D13：旧格式主表之后没有任何 sheet（旧实现返回零器件的空芯片）→ 不适用，继续尝试下一份配置
+/// D13：器件清单只来自性能数据，光谱是附加数据。
+/// 旧格式主表之后没有任何 sheet（只有性能数据；旧实现返回零器件的空芯片）
+/// → 8 个器件照常返回、光谱为空，并提示光谱数据缺失——与新格式找不到光谱文件是同一种情况
 #[test]
-fn d13_old_format_without_spectra_sheets_is_not_applicable() {
-    let dir = unique_temp_dir("diff_d13");
-    let path = dir.join(format!("{STEM}.xlsx"));
-    let mut wb = rust_xlsxwriter::Workbook::new();
-    let ws = wb.add_worksheet();
-    for col in 0..320u16 {
-        ws.write(0, col, "h").unwrap();
-    }
-    ws.write(1, 0, "u").unwrap();
-    ws.write(2, 0, 1.0).unwrap();
-    wb.save(&path).unwrap();
-    assert_eq!(parse_file(&path).unwrap_err().to_string(), unsupported());
+fn d13_old_format_without_spectra_returns_performance() {
+    let dir = unique_temp_dir("diff_d13a");
+    let path = write_old_format_custom(&dir, "c13", &old_devices(2), &[], false);
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert_eq!(warning, Some("c13 光谱数据缺失".to_string()));
+    assert_eq!(chip.name, "c13");
+    let names: Vec<&str> = chip.devices.iter().map(|d| d.as_ref().unwrap().name.as_str()).collect();
+    assert_eq!(names, ["A@c13", "B@c13", "C@c13", "D@c13", "E@c13", "F@c13", "G@c13", "H@c13"]);
+    let device = device(&chip, 7);
+    assert_eq!(device.u, vec![0.0, 1.0]);
+    assert_eq!(device.luminance, vec![80.0, 80.0]);
+    assert!(device.wavelength.is_empty());
+    assert_eq!(device.spectra, vec![Vec::<f64>::new(), Vec::<f64>::new()]);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// D13：光谱 sheet 在，但没有数据行（只有表头）→ 同样按光谱缺失处理并提示；
+/// 光谱行数以首个有数据的 sheet 为准，没有数据行的器件补 0
+#[test]
+fn d13_spectra_sheets_without_data_rows() {
+    let dir = unique_temp_dir("diff_d13b");
+    // 第 1 个 sheet 有 1 行数据，第 2 个只有表头，其余器件没有 sheet
+    let path = write_old_format_custom(&dir, "c13", &old_devices(2), &[("SiteA", 1), ("SiteB", 0)], false);
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert_eq!(warning, Some("c13 光谱数据缺失".to_string()));
+    assert_eq!(device(&chip, 0).wavelength, vec![500.0]);
+    assert_eq!(device(&chip, 0).spectra, vec![vec![0.0], vec![1.0]]);
+    assert_eq!(device(&chip, 1).wavelength, vec![0.0]);
+    assert_eq!(device(&chip, 7).wavelength, vec![0.0]);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// D13：光谱齐全时没有提示，名字仍取自 sheet 名
+#[test]
+fn d13_complete_spectra_do_not_warn() {
+    let dir = unique_temp_dir("diff_d13c");
+    let sheets = [("SiteA", 2), ("UnitB1", 2), ("SiteC", 2), ("SiteD", 2), ("SiteE", 2), ("SiteF", 2), ("SiteG", 2), ("SiteH", 2)];
+    let path = write_old_format_custom(&dir, "c13", &old_devices(2), &sheets, false);
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(device(&chip, 1).name, "B1@c13");
+    assert_eq!(device(&chip, 7).name, "H@c13");
     fs::remove_dir_all(&dir).ok();
 }

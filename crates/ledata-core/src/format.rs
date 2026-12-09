@@ -178,7 +178,7 @@ pub enum Transform {
 pub enum NameSource {
     /// 块首行第 0 格
     BlockFirstCell,
-    /// 按器件顺序对应的光谱网格名
+    /// 按器件顺序配对的光谱网格名；没有配对网格（该器件没有光谱）时改用 fallback
     PairedGridName,
 }
 
@@ -188,7 +188,10 @@ pub struct DeviceName {
     pub source: NameSource,
     pub strip_prefix: Option<String>,
     pub strip_chars: Option<usize>,
+    /// 占位符：`{text}` 处理后的来源文本、`{tag}` 槽位标签、`{chip}` 芯片名
     pub template: String,
+    /// 来源拿不到文本时的模板。目前只有一种情况：`paired_grid_name` 没有配对的光谱网格
+    pub fallback: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -341,7 +344,8 @@ pub struct WarnTexts {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
-    pub rows_equal: RowsEqual,
+    #[serde(default)]
+    pub rows_equal: Option<RowsEqual>,
     #[serde(default)]
     pub warnings: WarnTexts,
 }
@@ -390,18 +394,14 @@ impl SpectraSpec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Count {
     Number(usize),
+    /// 器件个数 = 性能数据切出的块数
     #[default]
     DeriveBlocks,
-    PairedGrids,
 }
 
 impl<'de> Deserialize<'de> for Count {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        number_or_name(
-            deserializer,
-            &[("derive_blocks", Count::DeriveBlocks), ("paired_grids", Count::PairedGrids)],
-            Count::Number,
-        )
+        number_or_name(deserializer, &[("derive_blocks", Count::DeriveBlocks)], Count::Number)
     }
 }
 
@@ -455,6 +455,16 @@ pub enum Tags {
     #[default]
     Letters,
     Numbers,
+}
+
+impl Tags {
+    /// 第 index 个槽位（从 0 起）的标签
+    pub fn render(&self, index: usize) -> String {
+        match self {
+            Tags::Letters => ops::slot_letters(index),
+            Tags::Numbers => (index + 1).to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -572,6 +582,14 @@ pub struct Variant {
     pub spectra: Option<SpectraPatch>,
 }
 
+/// 名称模板里只能用认识的占位符
+fn check_template(path: &str, template: &str) -> Result<(), ConfigError> {
+    match ops::unknown_placeholder(template) {
+        Some(unknown) => Err(format!("{path}：不认识的占位符 {unknown}（可用：{{text}} 来源文本、{{tag}} 槽位标签、{{chip}} 芯片名）")),
+        None => Ok(()),
+    }
+}
+
 // ---------- 配置本体 ----------
 
 /// 一份格式配置，对应一种表格格式
@@ -677,14 +695,18 @@ impl FormatConfig {
             return Err("performance.device_name：strip_prefix 与 strip_chars 只能指定其中一个".into());
         }
 
-        let paired = self.device_slots.count == Count::PairedGrids;
         let same_file = matches!(self.spectra.container, Container::SameFileGrids { .. });
-        if paired && !same_file {
-            return Err("device_slots.count：paired_grids 需要 spectra.container 为 same_file_grids（器件清单来自光谱网格）".into());
+        if name.source == NameSource::PairedGridName && !same_file {
+            return Err("performance.device_name.source：paired_grid_name 需要 spectra.container 为 same_file_grids（名字取自同文件里与器件配对的光谱网格）".into());
         }
-        if name.source == NameSource::PairedGridName && !paired {
-            return Err("performance.device_name.source：paired_grid_name 需要 device_slots.count 为 paired_grids".into());
+        if name.source == NameSource::PairedGridName {
+            // 没有配对光谱网格的器件是正常情况（光谱缺失），必须给得出名字
+            let fallback = name.fallback.as_deref().ok_or("performance.device_name.fallback：source 为 paired_grid_name 时必须给出 fallback，例如 \"{tag}@{chip}\"")?;
+            check_template("performance.device_name.fallback", fallback)?;
+        } else if name.fallback.is_some() {
+            return Err("performance.device_name.fallback：只有 source = paired_grid_name 用得到 fallback；block_first_cell 拿不到文本说明表格不合该格式".into());
         }
+        check_template("performance.device_name.template", &name.template)?;
         if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
             return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char）".into());
         }
@@ -802,6 +824,44 @@ mod tests {
         let slots = "\"device_slots\": { \"count\": 4, \"mapping\": \"site_minus_1\", \"tags\": \"letters\" }";
         let err = parse(&format!("{}, {slots}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
         assert!(err.starts_with("device_slots.mapping"), "{err}");
+    }
+
+    #[test]
+    fn paired_grid_name_needs_same_file_and_fallback() {
+        let paired = "\"device_name\": { \"source\": \"paired_grid_name\", \"strip_chars\": 4, \"template\": \"{text}@{chip}\" }";
+        // 容器不是 same_file_grids：没有可配对的光谱网格
+        let err = parse(&performance(&[ROW_BANDS_OK, FIELDS, paired])).unwrap_err();
+        assert!(err.starts_with("performance.device_name.source"), "{err}");
+        // 容器对了但没给 fallback
+        let same_file = "\"spectra\": { \"container\": { \"kind\": \"same_file_grids\", \"from_index\": 1 }, \"axis\": \"rows_wavelength\", \"coordinate\": { \"axis_column\": 0 } }";
+        let err = parse(&format!("{}, {same_file}", performance(&[ROW_BANDS_OK, FIELDS, paired]))).unwrap_err();
+        assert!(err.starts_with("performance.device_name.fallback"), "{err}");
+        // 都给齐：合法
+        let with_fallback = "\"device_name\": { \"source\": \"paired_grid_name\", \"strip_chars\": 4, \"template\": \"{text}@{chip}\", \"fallback\": \"{tag}@{chip}\" }";
+        assert!(parse(&format!("{}, {same_file}", performance(&[ROW_BANDS_OK, FIELDS, with_fallback]))).is_ok());
+        // block_first_cell 用不到 fallback
+        let stray = "\"device_name\": { \"source\": \"block_first_cell\", \"template\": \"{text}\", \"fallback\": \"{tag}\" }";
+        let err = parse(&performance(&[ROW_BANDS_OK, FIELDS, stray])).unwrap_err();
+        assert!(err.starts_with("performance.device_name.fallback"), "{err}");
+    }
+
+    #[test]
+    fn name_template_placeholders_are_checked() {
+        let name = "\"device_name\": { \"source\": \"block_first_cell\", \"template\": \"D{text}@{site}\" }";
+        let err = parse(&performance(&[ROW_BANDS_OK, FIELDS, name])).unwrap_err();
+        assert!(err.starts_with("performance.device_name.template") && err.contains("{site}"), "{err}");
+    }
+
+    #[test]
+    fn count_is_number_or_derive_blocks() {
+        let slots = "\"device_slots\": { \"count\": \"derive_blocks\", \"mapping\": \"order\", \"tags\": \"letters\" }";
+        let config = parse(&format!("{}, {slots}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap();
+        assert_eq!(config.device_slots.count, Count::DeriveBlocks);
+        assert_eq!((config.device_slots.tags.render(0), config.device_slots.tags.render(7)), ("A".to_string(), "H".to_string()));
+        // 器件清单不再取自光谱网格
+        let paired = "\"device_slots\": { \"count\": \"paired_grids\", \"mapping\": \"order\", \"tags\": \"letters\" }";
+        let err = parse(&format!("{}, {paired}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
+        assert!(err.contains("paired_grids"), "{err}");
     }
 
     #[test]

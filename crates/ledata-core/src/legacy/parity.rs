@@ -122,14 +122,10 @@ fn old_devices_custom(n: usize) -> Vec<OldDeviceSpec> {
 #[test]
 fn old_format() {
     let dir = unique_temp_dir("p_old");
-    // 可见光（含空器件）；红外；光谱 sheet 少于或多于列块
+    // 可见光（含空器件）；红外。光谱 sheet 数 ≠ 8 的文件与旧实现的结果不同，见 tests/difference_tests.rs 的 D13
     let path = write_old_format_ex(&dir, "vis", &old_devices(8), Some(3), OldVariant { infrared: false, sheet_count: 8 });
     assert_same_file(&path);
     let path = write_old_format_ex(&dir, "ir", &old_devices(8), None, OldVariant { infrared: true, sheet_count: 8 });
-    assert_same_file(&path);
-    let path = write_old_format_ex(&dir, "few", &old_devices(8), None, OldVariant { infrared: false, sheet_count: 3 });
-    assert_same_file(&path);
-    let path = write_old_format_ex(&dir, "many", &old_devices(8), None, OldVariant { infrared: false, sheet_count: 10 });
     assert_same_file(&path);
     // 第二个光谱 sheet 更矮；sheet 名带多位编号；数字以文本存储
     let path = write_old_format_custom(

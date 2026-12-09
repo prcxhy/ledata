@@ -82,6 +82,8 @@ struct Block {
 struct Draft {
     device: DeviceData,
     site: Option<usize>,
+    /// 是否拿到了光谱数据；没有也照常返回（光谱是附加数据）
+    has_spectra: bool,
 }
 
 fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, Option<String>), NotApplicable> {
@@ -99,6 +101,12 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let n_rows = perf_grid.height().checked_sub(data_start).ok_or(())?;
     let blocks = layout_blocks(perf_grid, data_start, n_rows, &perf.layout)?;
     let spectra = Spectra::open(&cfg.spectra, grids, ctx, &chip_name)?;
+    // 与器件按序配对的光谱网格（同文件容器）；其他容器没有
+    let paired_grids: &[&Grid] = match &spectra {
+        Spectra::SameFile { paired, .. } => paired,
+        _ => &[],
+    };
+    let spc_length = spectra_rows(paired_grids, cfg.spectra.coordinate.data_start_row);
 
     // 槽位号：取编号字符减 1，或按出现顺序
     let site_of = |text: &str, order: usize| -> Result<Option<usize>, NotApplicable> {
@@ -109,40 +117,38 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
         })
     };
     let name_spec = &perf.device_name;
-    // 名字来源单元格为空、或不够要去掉的字符数，都算不适用（对照表 D5、D6）
-    let named = |raw: &str, order: usize| -> Result<(String, Option<usize>), NotApplicable> {
-        let text = ops::strip_name(raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars).ok_or(())?;
-        let site = site_of(text, order)?;
-        Ok((ops::render_name(&name_spec.template, text, &chip_name), site))
+    // 名字来源：块首格，或与器件配对的光谱网格名。
+    // 来源格为空、或不够要去掉的字符数，都算不适用（对照表 D5、D6）；
+    // 没有配对的光谱网格则是"这个器件没有光谱"，属正常情况，改用 fallback 模板（按槽位标签命名）
+    let named = |index: usize, block: &Block| -> Result<(String, Option<usize>), NotApplicable> {
+        let tag = cfg.device_slots.tags.render(index);
+        let raw = match name_spec.source {
+            NameSource::BlockFirstCell => Some(perf_grid.cell(block.first_row, 0).as_text().ok_or(())?),
+            NameSource::PairedGridName => match paired_grids.get(index) {
+                Some(grid) => Some(grid.name.clone().ok_or(())?),
+                None => None,
+            },
+        };
+        let Some(raw) = raw else {
+            // 没有来源文本，编号只能按顺序给
+            let site = matches!(perf.site_number, SiteNumber::Order).then_some(index);
+            let fallback = name_spec.fallback.as_deref().ok_or(())?;
+            return Ok((ops::render_name(fallback, "", &tag, &chip_name), site));
+        };
+        let text = ops::strip_name(&raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars).ok_or(())?;
+        let site = site_of(text, index)?;
+        Ok((ops::render_name(&name_spec.template, text, &tag, &chip_name), site))
     };
 
+    // 器件清单只来自性能数据：一个数据块一个器件。光谱是附加数据，有没有都不影响器件的有无
     let mut drafts: Vec<Draft> = Vec::new();
-    match (&cfg.device_slots.count, &spectra) {
-        // 器件清单取自光谱网格：个数与名字来自网格，列块按序配对
-        (Count::PairedGrids, Spectra::SameFile { paired, .. }) => {
-            let spc_length = spectra_rows(paired);
-            for (i, grid) in paired.iter().enumerate() {
-                let raw = grid.name.as_deref().ok_or(())?;
-                let (name, site) = named(raw, i)?;
-                let mut device = DeviceData::new(&name, is_vis, n_rows, spc_length);
-                if let Some(block) = blocks.get(i) {
-                    read_performance(perf_grid, block, perf, &mut device)?;
-                }
-                drafts.push(Draft { device, site });
-            }
-        }
-        (Count::PairedGrids, _) => return Err(()),
-        _ => {
-            for (i, block) in blocks.iter().enumerate() {
-                let raw = perf_grid.cell(block.first_row, 0).as_text().ok_or(())?;
-                let (name, site) = named(&raw, i)?;
-                let mut device = DeviceData::new(&name, is_vis, block.rows, 0);
-                read_performance(perf_grid, block, perf, &mut device)?;
-                drafts.push(Draft { device, site });
-            }
-        }
+    for (index, block) in blocks.iter().enumerate() {
+        let (name, site) = named(index, block)?;
+        let mut device = DeviceData::new(&name, is_vis, block.rows, spc_length);
+        read_performance(perf_grid, block, perf, &mut device)?;
+        drafts.push(Draft { device, site, has_spectra: false });
     }
-    // 一个器件都没有：表格不合该格式（旧实现在"旧格式没有光谱 sheet"时会返回空芯片，对照表 D13）
+    // 一个器件都没有：表格不合该格式
     if drafts.is_empty() {
         return Err(());
     }
@@ -151,22 +157,21 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     match &spectra {
         Spectra::None => {}
         Spectra::SameFile { paired, spec } => {
-            let spc_length = spectra_rows(paired);
             let coord = spec.coordinate;
             let axis_column = coord.axis_column.ok_or(())?;
             for (i, draft) in drafts.iter_mut().enumerate() {
-                let Some(grid) = paired.get(i) else { break };
-                for index in 0..grid.height().saturating_sub(coord.data_start_row) {
-                    // 行数以首个非空光谱网格为准（对照表 D8）
-                    if index >= spc_length {
-                        break;
-                    }
+                // 没有与该器件配对的光谱网格：光谱留空，性能数据照常返回
+                let Some(grid) = paired.get(i) else { continue };
+                let rows = grid.height().saturating_sub(coord.data_start_row);
+                // 行数以首个非空光谱网格为准（对照表 D8）
+                for index in 0..rows.min(spc_length) {
                     let row = coord.data_start_row + index;
                     draft.device.wavelength[index] = grid.cell(row, axis_column).as_f64().unwrap_or(0.0);
                     for (v, intensities) in draft.device.spectra.iter_mut().enumerate() {
                         intensities[index] = grid.cell(row, coord.skip_fields + v).as_f64().unwrap_or(0.0);
                     }
                 }
+                draft.has_spectra = rows > 0;
             }
         }
         Spectra::External { table, warning: found, spec } => {
@@ -182,6 +187,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
                     let (start, end) = window.map_or((0, usize::MAX), |w| (w.start, w.end));
                     let wavelength = ops::window(&table.wavelength, start, end).to_vec();
                     for (i, draft) in drafts.iter_mut().enumerate() {
+                        draft.has_spectra = true;
                         draft.device.wavelength = wavelength.clone();
                         for (index, intensities) in draft.device.spectra.iter_mut().enumerate() {
                             if let Some(source) = table.rows.get(i * points + index) {
@@ -201,12 +207,18 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
         EmptyFilter::FilterNoValidPoint => draft.device.u.iter().zip(draft.device.luminance.iter()).any(|(u, l)| *u > 0.0 && *l > 0.0),
         EmptyFilter::AbsentByLayout => true,
     };
+    // 有保留下来的器件没拿到光谱：提示一声（对照表 D13）。被空器件过滤掉的不算
+    if let Spectra::SameFile { spec, .. } = &spectra {
+        if drafts.iter().any(|draft| keep(draft) && !draft.has_spectra) {
+            warning = Some(format!("{} {}", ctx.stem, spec.missing_text()));
+        }
+    }
     let sites: Vec<Option<usize>> = drafts.iter().map(|draft| draft.site).collect();
     let found: Vec<Option<DeviceData>> = drafts.into_iter().map(|draft| keep(&draft).then_some(draft.device)).collect();
 
     let count = match cfg.device_slots.count {
         Count::Number(n) => n,
-        _ => found.len(),
+        Count::DeriveBlocks => found.len(),
     };
     let mut devices: Vec<Option<DeviceData>> = match cfg.device_slots.mapping {
         Mapping::Order => {
@@ -325,9 +337,9 @@ impl<'a> Spectra<'a> {
     }
 }
 
-/// 光谱行数：首个非空光谱网格的行数减 1；一个都没有则为 1
-fn spectra_rows(paired: &[&Grid]) -> usize {
-    paired.iter().find(|grid| grid.height() > 0).map_or(1, |grid| grid.height() - 1)
+/// 光谱行数：以首个非空的光谱网格为准（行数减去数据起始行）；一个都没有则为 0，即光谱缺失
+fn spectra_rows(paired: &[&Grid], data_start_row: usize) -> usize {
+    paired.iter().find(|grid| grid.height() > 0).map_or(0, |grid| grid.height().saturating_sub(data_start_row))
 }
 
 fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<(Option<TextTable>, Option<String>), NotApplicable> {
