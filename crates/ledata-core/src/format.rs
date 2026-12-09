@@ -277,9 +277,15 @@ pub enum Axis {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceSplitKind {
+    /// 每个光谱网格（或文本的一节）是一个器件
     #[default]
     PerGrid,
+    /// 每个器件占连续的若干行（行 = 电压点）
     PerRowGroup,
+    /// 每个器件占连续的若干列（行 = 波长点）
+    PerColumnGroup,
+    /// 整张表就是一个器件
+    Single,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,17 +724,7 @@ impl FormatConfig {
         let spectra = &self.spectra;
         match &spectra.container {
             Container::None => {}
-            Container::SameFileGrids { .. } => {
-                if spectra.axis != Axis::RowsWavelength {
-                    return Err("spectra.axis：same_file_grids 容器当前只支持 rows_wavelength".into());
-                }
-                if spectra.device_split.kind != DeviceSplitKind::PerGrid {
-                    return Err("spectra.device_split：same_file_grids 容器当前只支持 per_grid".into());
-                }
-                if spectra.coordinate.axis_column.is_none() {
-                    return Err("spectra.coordinate.axis_column：rows_wavelength 轴向必须指定波长所在列".into());
-                }
-            }
+            Container::SameFileGrids { .. } => {}
             Container::ExternalFile { reader } => {
                 let FileReader::Text { delimiter, encoding } = reader else {
                     return Err("spectra.container.reader：external_file 容器当前只支持文本文件（kind = text）".into());
@@ -745,15 +741,36 @@ impl FormatConfig {
                 if locate.stem_glob.is_none() {
                     return Err("spectra.locate.stem_glob：name_pattern 定位必须给出文件名主干的通配模式".into());
                 }
-                if spectra.axis != Axis::RowsVoltage {
-                    return Err("spectra.axis：external_file 容器当前只支持 rows_voltage".into());
+            }
+        }
+        // 没有光谱的配置，下面的都不必写
+        if !matches!(spectra.container, Container::None) {
+            let kind = spectra.device_split.kind;
+            // 轴向决定波长轴在哪一行或哪一列，也决定行代表什么
+            match spectra.axis {
+                Axis::RowsVoltage => {
+                    if spectra.coordinate.axis_row.is_none() {
+                        return Err("spectra.coordinate.axis_row：rows_voltage 轴向必须指定波长所在的行".into());
+                    }
+                    if kind == DeviceSplitKind::PerColumnGroup {
+                        return Err("spectra.device_split：per_column_group 的行是波长点、列是电压点，需要 axis = rows_wavelength".into());
+                    }
                 }
-                if spectra.device_split.kind != DeviceSplitKind::PerRowGroup || spectra.device_split.group_size.is_none() {
-                    return Err("spectra.device_split：external_file 容器当前只支持带 group_size 的 per_row_group".into());
+                Axis::RowsWavelength => {
+                    if spectra.coordinate.axis_column.is_none() {
+                        return Err("spectra.coordinate.axis_column：rows_wavelength 轴向必须指定波长所在的列".into());
+                    }
+                    if kind == DeviceSplitKind::PerRowGroup {
+                        return Err("spectra.device_split：per_row_group 的行是电压点，需要 axis = rows_voltage".into());
+                    }
                 }
-                if (spectra.coordinate.axis_row, spectra.coordinate.data_start_row) != (Some(0), 1) {
-                    return Err("spectra.coordinate：当前版本只支持 axis_row = 0、data_start_row = 1（波长在首行，数据紧随其后）".into());
-                }
+            }
+            let grouped = matches!(kind, DeviceSplitKind::PerRowGroup | DeviceSplitKind::PerColumnGroup);
+            if grouped && spectra.device_split.group_size.is_none() {
+                return Err("spectra.device_split.group_size：per_row_group / per_column_group 必须给出每个器件的点数（voltage_points 或数字）".into());
+            }
+            if kind == DeviceSplitKind::PerGrid && !matches!(spectra.container, Container::SameFileGrids { .. }) {
+                return Err("spectra.device_split：per_grid 只用于 same_file_grids（每个光谱网格一个器件）；独立文件请用 per_row_group、per_column_group 或 single".into());
             }
         }
         if let Some(window) = spectra.window {
@@ -873,6 +890,28 @@ mod tests {
         let external = "\"spectra\": { \"container\": { \"kind\": \"external_file\", \"reader\": { \"kind\": \"text\", \"delimiter\": \",\" } } }";
         let err = parse(&format!("{}, {external}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
         assert!(err.starts_with("spectra.locate"), "{err}");
+    }
+
+    #[test]
+    fn spectra_axis_and_split_must_agree() {
+        let base = performance(&[ROW_BANDS_OK, FIELDS, NAME]);
+        let same_file = "\"spectra\": { \"container\": { \"kind\": \"same_file_grids\", \"from_index\": 1 }, ";
+        let full = |tail: &str| format!("{base}, {same_file}{tail}");
+        // 行 = 电压点：必须指明波长所在的行
+        let err = parse(&full("\"axis\": \"rows_voltage\", \"device_split\": { \"type\": \"per_grid\" }, \"coordinate\": {} }")).unwrap_err();
+        assert!(err.starts_with("spectra.coordinate.axis_row"), "{err}");
+        // 行 = 波长点：必须指明波长所在的列
+        let err = parse(&full("\"axis\": \"rows_wavelength\", \"device_split\": { \"type\": \"per_grid\" }, \"coordinate\": {} }")).unwrap_err();
+        assert!(err.starts_with("spectra.coordinate.axis_column"), "{err}");
+        // 按列分组的前提是行 = 波长点
+        let err = parse(&full("\"axis\": \"rows_voltage\", \"device_split\": { \"type\": \"per_column_group\", \"group_size\": 3 }, \"coordinate\": { \"axis_row\": 0 } }")).unwrap_err();
+        assert!(err.starts_with("spectra.device_split"), "{err}");
+        // 分组必须给出每个器件的点数
+        let err = parse(&full("\"axis\": \"rows_voltage\", \"device_split\": { \"type\": \"per_row_group\" }, \"coordinate\": { \"axis_row\": 0 } }")).unwrap_err();
+        assert!(err.starts_with("spectra.device_split.group_size"), "{err}");
+        // 两种轴向都可用
+        assert!(parse(&full("\"axis\": \"rows_voltage\", \"device_split\": { \"type\": \"single\" }, \"coordinate\": { \"axis_row\": 0 } }")).is_ok());
+        assert!(parse(&full("\"axis\": \"rows_wavelength\", \"device_split\": { \"type\": \"single\" }, \"coordinate\": { \"axis_column\": 0 } }")).is_ok());
     }
 
     #[test]

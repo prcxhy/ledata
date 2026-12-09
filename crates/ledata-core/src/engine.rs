@@ -2,6 +2,7 @@
 //! 由入口层决定尝试下一份配置还是报"格式不受支持"。读取层之上的步骤只认 Grid。
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use calamine::{Reader, Xlsx, open_workbook};
@@ -107,7 +108,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let spectra = Spectra::open(&cfg.spectra, grids, ctx, &chip_name)?;
     // 与器件按序配对的光谱网格（同文件容器）；其他容器没有
     let paired_grids: &[&Grid] = match &spectra {
-        Spectra::SameFile { paired, .. } => paired,
+        Spectra::PerGrid { grids, .. } => grids,
         _ => &[],
     };
     let spc_length = spectra_rows(paired_grids, cfg.spectra.coordinate.data_start_row);
@@ -160,46 +161,43 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let mut warning = None;
     match &spectra {
         Spectra::None => {}
-        Spectra::SameFile { paired, spec } => {
-            let coord = spec.coordinate;
-            let axis_column = coord.axis_column.ok_or(())?;
+        // 每个器件一张表：与器件按序配对的光谱网格
+        Spectra::PerGrid { grids, spec } => {
             for (i, draft) in drafts.iter_mut().enumerate() {
                 // 没有与该器件配对的光谱网格：光谱留空，性能数据照常返回
-                let Some(grid) = paired.get(i) else { continue };
-                let rows = grid.height().saturating_sub(coord.data_start_row);
-                // 行数以首个非空光谱网格为准（对照表 D8）
-                for index in 0..rows.min(spc_length) {
-                    let row = coord.data_start_row + index;
-                    draft.device.wavelength[index] = grid.cell(row, axis_column).as_f64().unwrap_or(0.0);
-                    for (v, intensities) in draft.device.spectra.iter_mut().enumerate() {
-                        intensities[index] = grid.cell(row, coord.skip_fields + v).as_f64().unwrap_or(0.0);
-                    }
-                }
-                draft.has_spectra = rows > 0;
+                let Some(grid) = grids.get(i) else { continue };
+                draft.has_spectra = grid.height() > spec.coordinate.data_start_row;
+                let rows = grid_numbers(grid);
+                let points = draft.device.u.len();
+                let cols = own_columns(spec, grid.width(), points);
+                let (wavelength, values) = match spec.axis {
+                    // 行数以首个非空光谱网格为准（对照表 D8）：矮的补 0，高的截断
+                    Axis::RowsWavelength => extract(spec, &rows, spec.coordinate.data_start_row..rows.len(), cols, spc_length),
+                    // 行是电压点，与器件的电压点一一对应
+                    Axis::RowsVoltage => extract(spec, &rows, spec.coordinate.data_start_row..rows.len(), cols, points),
+                };
+                store(draft, spec, wavelength, values);
             }
         }
-        Spectra::External { table, warning: found, spec } => {
+        // 全部器件共一张表：独立文件，或同一张网格里的一个区域
+        Spectra::OneTable { table, warning: found, spec } => {
             warning = found.clone();
-            if let Some(table) = table {
+            if let Some(rows) = table {
                 let points = drafts.first().map_or(0, |d| d.device.u.len());
-                let window = spec.window;
-                // 波长表头不足 3 个字段或不足窗口、行数对不上：整份光谱按"不匹配"处理（对照表 D3）
-                let usable = !table.wavelength.is_empty()
-                    && table.rows.len() == drafts.len() * points
-                    && window.is_none_or(|w| table.wavelength.len() >= w.end);
-                if usable {
-                    let (start, end) = window.map_or((0, usize::MAX), |w| (w.start, w.end));
-                    let wavelength = ops::window(&table.wavelength, start, end).to_vec();
+                if let Some(groups) = table_groups(spec, rows, drafts.len(), points) {
                     for (i, draft) in drafts.iter_mut().enumerate() {
+                        let (row_range, cols) = groups.device(spec, i);
                         draft.has_spectra = true;
-                        draft.device.wavelength = wavelength.clone();
-                        for (index, intensities) in draft.device.spectra.iter_mut().enumerate() {
-                            if let Some(source) = table.rows.get(i * points + index) {
-                                *intensities = ops::window(source, start, end).to_vec();
-                            }
-                        }
+                        // 输出的行是电压点：行 = 电压点时每个器件 group 行；行 = 波长点时全部波长行转过来
+                        let rows_out = match spec.axis {
+                            Axis::RowsVoltage => groups.group,
+                            Axis::RowsWavelength => row_range.len(),
+                        };
+                        let (wavelength, values) = extract(spec, rows, row_range, cols, rows_out);
+                        store(draft, spec, wavelength, values);
                     }
                 } else {
+                    // 波长轴缺失、行数或列数对不上、不够窗口：整份光谱按"不匹配"处理（对照表 D3）
                     warning = Some(format!("{} {}", ctx.stem, spec.mismatch_text()));
                 }
             }
@@ -212,7 +210,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
         EmptyFilter::AbsentByLayout => true,
     };
     // 有保留下来的器件没拿到光谱：提示一声（对照表 D13）。被空器件过滤掉的不算
-    if let Spectra::SameFile { spec, .. } = &spectra {
+    if let Spectra::PerGrid { spec, .. } = &spectra {
         if drafts.iter().any(|draft| keep(draft) && !draft.has_spectra) {
             warning = Some(format!("{} {}", ctx.stem, spec.missing_text()));
         }
@@ -312,41 +310,147 @@ fn chip_name(spec: &ChipName, stem: &str) -> Result<String, NotApplicable> {
 }
 
 // ---------- 光谱 ----------
+/// 一张光谱表的数值行
+type Table = Vec<Vec<f64>>;
 
 /// 已定位的光谱来源
 enum Spectra<'a> {
     None,
-    /// 同文件的其他网格：与器件按序配对
-    SameFile { paired: Vec<&'a Grid>, spec: &'a SpectraSpec },
-    /// 独立文本文件；warning 为 Some 时整份光谱不可用
-    External { table: Option<TextTable>, warning: Option<String>, spec: &'a SpectraSpec },
-}
-
-/// 独立光谱文件读成的数值表：波长轴 + 逐行强度（都已去掉前缀字段，未裁窗口）
-struct TextTable {
-    wavelength: Vec<f64>,
-    rows: Vec<Vec<f64>>,
+    /// 每个器件一张表：同文件里与器件按序配对的光谱网格
+    PerGrid { grids: Vec<&'a Grid>, spec: &'a SpectraSpec },
+    /// 全部器件共一张表：独立文件，或同一张网格里的一个区域。
+    /// table 为 None 表示整份光谱不可用，这时 warning 一定有值
+    OneTable { table: Option<Table>, warning: Option<String>, spec: &'a SpectraSpec },
 }
 
 impl<'a> Spectra<'a> {
     fn open(spec: &'a SpectraSpec, grids: &'a [Grid], ctx: &FileContext, chip_name: &str) -> Result<Self, NotApplicable> {
         Ok(match &spec.container {
             Container::None => Spectra::None,
-            Container::SameFileGrids { from_index } => Spectra::SameFile { paired: grids.iter().skip(*from_index).collect(), spec },
+            Container::SameFileGrids { from_index } => match spec.device_split.kind {
+                DeviceSplitKind::PerGrid => Spectra::PerGrid { grids: grids.iter().skip(*from_index).collect(), spec },
+                // 一张网格装全部器件
+                _ => Spectra::OneTable { table: Some(grid_numbers(grids.get(*from_index).ok_or(())?)), warning: None, spec },
+            },
             Container::ExternalFile { reader } => {
-                let (table, warning) = open_external(spec, reader, ctx, chip_name)?;
-                Spectra::External { table, warning, spec }
+                let Located { table, warning } = open_external(spec, reader, ctx, chip_name)?;
+                Spectra::OneTable { table, warning, spec }
             }
         })
     }
 }
 
-/// 光谱行数：以首个非空的光谱网格为准（行数减去数据起始行）；一个都没有则为 0，即光谱缺失
-fn spectra_rows(paired: &[&Grid], data_start_row: usize) -> usize {
-    paired.iter().find(|grid| grid.height() > 0).map_or(0, |grid| grid.height().saturating_sub(data_start_row))
+/// 网格转数值表：取不到数值的单元格记 0
+fn grid_numbers(grid: &Grid) -> Vec<Vec<f64>> {
+    (0..grid.height()).map(|row| (0..grid.width()).map(|col| grid.cell(row, col).as_f64().unwrap_or(0.0)).collect()).collect()
 }
 
-fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<(Option<TextTable>, Option<String>), NotApplicable> {
+/// 光谱表的数据行数：以首个非空光谱网格为准（行数减去数据起始行）；一个都没有则为 0，即光谱缺失
+fn spectra_rows(grids: &[&Grid], data_start_row: usize) -> usize {
+    grids.iter().find(|grid| grid.height() > 0).map_or(0, |grid| grid.height().saturating_sub(data_start_row))
+}
+
+/// 一个器件占的列范围：rows_voltage 时是全部波长列；rows_wavelength 时是它的电压点列
+fn own_columns(spec: &SpectraSpec, width: usize, points: usize) -> Range<usize> {
+    let skip = spec.coordinate.skip_fields;
+    match spec.axis {
+        Axis::RowsVoltage => skip..width,
+        Axis::RowsWavelength => skip..skip + points,
+    }
+}
+
+/// 整张光谱表怎么切给各器件：每个器件占连续 group 行（rows_voltage）或 group 列（rows_wavelength）
+struct Groups {
+    first_row: usize,
+    group: usize,
+    width: usize,
+    rows: usize,
+}
+
+impl Groups {
+    /// 第 index 个器件在表里的行范围与列范围
+    fn device(&self, spec: &SpectraSpec, index: usize) -> (Range<usize>, Range<usize>) {
+        let skip = spec.coordinate.skip_fields;
+        let (start, group) = (self.first_row, self.group);
+        match spec.axis {
+            Axis::RowsVoltage => (start + index * group..start + (index + 1) * group, skip..self.width),
+            Axis::RowsWavelength => (start..self.rows, skip + index * group..skip + (index + 1) * group),
+        }
+    }
+}
+
+/// 按器件数、电压点数核对整张光谱表的结构；对不上返回 None。
+/// 波长轴一个点都没有、行数或列数不等于"器件数 × 每器件点数"、不够波长窗口，都算不匹配
+fn table_groups(spec: &SpectraSpec, rows: &[Vec<f64>], devices: usize, points: usize) -> Option<Groups> {
+    let coord = spec.coordinate;
+    let single = spec.device_split.kind == DeviceSplitKind::Single;
+    let group = match spec.device_split.group_size {
+        Some(GroupSize::VoltagePoints) => points,
+        Some(GroupSize::Fixed(n)) => n,
+        // single 表示整张表就是一个器件，不必写 group_size
+        None if single => points,
+        None => return None,
+    };
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let (wavelength_len, device_len, expected) = match spec.axis {
+        // 波长轴在某一行；其后每一行是一个电压点
+        Axis::RowsVoltage => {
+            let axis = coord.axis_row?;
+            let wavelength = rows.get(axis).map_or(0, |row| row.len().saturating_sub(coord.skip_fields));
+            (wavelength, rows.len().saturating_sub(coord.data_start_row), devices * group)
+        }
+        // 每一行是一个波长点；波长在某一行首列，其后是各电压点的强度
+        Axis::RowsWavelength => (rows.len().saturating_sub(coord.data_start_row), width.saturating_sub(coord.skip_fields), devices * group),
+    };
+    if group == 0 || wavelength_len == 0 || device_len != expected {
+        return None;
+    }
+    if spec.window.is_some_and(|w| wavelength_len < w.end) {
+        return None;
+    }
+    Some(Groups { first_row: coord.data_start_row, group, width, rows: rows.len() })
+}
+
+/// 从光谱表里取出一个器件的光谱，规约成"行 = 电压点、列 = 波长"。
+/// `row_range` 是它在表里的行范围，`cols` 是列范围；`rows_out` 是输出应有的行数，不足补 0、超出截断
+fn extract(spec: &SpectraSpec, rows: &[Vec<f64>], row_range: Range<usize>, cols: Range<usize>, rows_out: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let at = |row: usize, col: usize| rows.get(row).and_then(|cells| cells.get(col)).copied().unwrap_or(0.0);
+    match spec.axis {
+        Axis::RowsVoltage => {
+            let axis = spec.coordinate.axis_row.unwrap_or(0);
+            let wavelength = cols.clone().map(|col| at(axis, col)).collect();
+            let values = (0..rows_out).map(|v| cols.clone().map(|col| at(row_range.start + v, col)).collect()).collect();
+            (wavelength, values)
+        }
+        Axis::RowsWavelength => {
+            let axis = spec.coordinate.axis_column.unwrap_or(0);
+            let mut wavelength = vec![0.0; rows_out];
+            let mut values = vec![vec![0.0; rows_out]; cols.len()];
+            for (w, row) in row_range.clone().enumerate().take(rows_out) {
+                wavelength[w] = at(row, axis);
+                for (v, col) in cols.clone().enumerate() {
+                    values[v][w] = at(row, col);
+                }
+            }
+            (wavelength, values)
+        }
+    }
+}
+
+/// 裁波长窗口后写进器件
+fn store(draft: &mut Draft, spec: &SpectraSpec, wavelength: Vec<f64>, values: Vec<Vec<f64>>) {
+    let (start, end) = spec.window.map_or((0, usize::MAX), |w| (w.start, w.end));
+    draft.device.wavelength = ops::window(&wavelength, start, end).to_vec();
+    draft.device.spectra = values.iter().map(|row| ops::window(row, start, end).to_vec()).collect();
+}
+
+/// 找到的光谱表；table 为 None 时 warning 说明原因
+struct Located {
+    table: Option<Table>,
+    warning: Option<String>,
+}
+
+fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<Located, NotApplicable> {
     let locate = spec.locate.as_ref().ok_or(())?;
     let FileReader::Text { delimiter, .. } = reader else { return Err(()) };
     if delimiter != "," {
@@ -371,16 +475,16 @@ fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chi
     };
     let warn = |text: &str| Some(format!("{} {}", ctx.stem, text));
     if unreadable {
-        return Ok((None, warn(spec.unreadable_text())));
+        return Ok(Located { table: None, warning: warn(spec.unreadable_text()) });
     }
     // 找不到文件与文件内容为空是同一回事
     if text.is_empty() {
-        return Ok((None, warn(spec.missing_text())));
+        return Ok(Located { table: None, warning: warn(spec.missing_text()) });
     }
-    match read_text_table(&text, spec.coordinate.skip_fields) {
-        Some(table) => Ok((Some(table), None)),
+    match read_text_table(&text) {
+        Some(table) => Ok(Located { table: Some(table), warning: None }),
         // 文件里没有换行符（对照表 D2）
-        None => Ok((None, warn(spec.mismatch_text()))),
+        None => Ok(Located { table: None, warning: warn(spec.mismatch_text()) }),
     }
 }
 
@@ -389,15 +493,15 @@ fn has_extension(allowed: &[String], file_name: &str) -> bool {
         || Path::new(file_name).extension().and_then(|e| e.to_str()).is_some_and(|ext| allowed.iter().any(|a| a.eq_ignore_ascii_case(ext)))
 }
 
-/// 独立光谱文本文件。P0 只有一种读法，与旧实现的拆分规则一一对应：首行是波长表头，其余按空白切成一行行记录，
-/// 字段用逗号分隔，数值按标准规则解析（失败记 0）。通用文本读取器接入后替换这里并重跑对拍。
-fn read_text_table(text: &str, skip_fields: usize) -> Option<TextTable> {
+/// 独立光谱文本文件读成的数值表：首行是表头行，其后每行一条记录（按空白分行），字段用逗号分隔，
+/// 数值按标准规则解析（失败记 0）。保留全部字段，跳过前缀字段由配置在取数时处理。
+/// 通用文本读取器接入后替换这里。
+fn read_text_table(text: &str) -> Option<Vec<Vec<f64>>> {
     let (axis, data) = text.split_once('\n')?;
     let number = |piece: &str| piece.parse::<f64>().unwrap_or(0.0);
-    Some(TextTable {
-        wavelength: axis.trim().split(',').skip(skip_fields).map(number).collect(),
-        rows: data.split_whitespace().map(|record| record.split(',').skip(skip_fields).map(number).collect()).collect(),
-    })
+    let mut rows = vec![axis.trim().split(',').map(number).collect::<Vec<f64>>()];
+    rows.extend(data.split_whitespace().map(|record| record.split(',').map(number).collect()));
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -405,13 +509,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_table_split_rules() {
-        let text = "SiteNumber,Voltage(V),200.5,201.5\r\nSite1,0.0,1.5,2.5\r\nSite1,0.2,3.5,x\r\n";
-        let table = read_text_table(text, 2).unwrap();
-        assert_eq!(table.wavelength, vec![200.5, 201.5]);
-        assert_eq!(table.rows, vec![vec![1.5, 2.5], vec![3.5, 0.0]]);
+    fn text_table_split_rules() {        let text = "SiteNumber,Voltage(V),200.5,201.5\r\nSite1,0.0,1.5,2.5\r\nSite1,0.2,3.5,x\r\n";
+        // 保留全部字段；取不出数值的记 0
+        assert_eq!(
+            read_text_table(text).unwrap(),
+            vec![vec![0.0, 0.0, 200.5, 201.5], vec![0.0, 0.0, 1.5, 2.5], vec![0.0, 0.2, 3.5, 0.0]]
+        );
         // 没有换行符
-        assert!(read_text_table("SiteNumber,Voltage(V)", 2).is_none());
+        assert!(read_text_table("SiteNumber,Voltage(V)").is_none());
     }
 
     #[test]

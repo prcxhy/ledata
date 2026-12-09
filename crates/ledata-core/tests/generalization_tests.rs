@@ -65,10 +65,7 @@ fn transpose(sheet: &Sheet) -> Sheet {
     (0..width).map(|c| (0..sheet.len()).map(|r| sheet[r][c]).collect()).collect()
 }
 
-fn write_sheet(dir: &Path, chip: &str, sheet: &Sheet) -> PathBuf {
-    let path = dir.join(format!("{chip}.xlsx"));
-    let mut wb = rust_xlsxwriter::Workbook::new();
-    let ws = wb.add_worksheet();
+fn write_cells(ws: &mut rust_xlsxwriter::Worksheet, sheet: &Sheet) {
     for (r, row) in sheet.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
             match cell {
@@ -81,6 +78,20 @@ fn write_sheet(dir: &Path, chip: &str, sheet: &Sheet) -> PathBuf {
                 }
             }
         }
+    }
+}
+
+fn write_sheet(dir: &Path, chip: &str, sheet: &Sheet) -> PathBuf {
+    write_workbook(dir, chip, &[("Sheet1", sheet)])
+}
+
+fn write_workbook(dir: &Path, chip: &str, sheets: &[(&str, &Sheet)]) -> PathBuf {
+    let path = dir.join(format!("{chip}.xlsx"));
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    for (name, sheet) in sheets {
+        let ws = wb.add_worksheet();
+        ws.set_name(*name).unwrap();
+        write_cells(ws, sheet);
     }
     wb.save(&path).unwrap();
     path
@@ -187,5 +198,201 @@ fn block_layout_and_record_axis_combinations() {
         assert_eq!(warning, None, "{name}");
         assert_eq!(json(&chip), expected, "{name}");
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- S3 光谱轴向 × S1 容器 × S4 器件切分 ----------
+
+const WAVELENGTH: [f64; 4] = [400.0, 410.0, 420.0, 430.0];
+
+/// 强度：器件、电压点、波长点各贡献一个数位，便于发现串位
+fn intensity(d: usize, v: usize, w: usize) -> f64 {
+    (d * 100 + v * 10 + w) as f64
+}
+
+/// 一个器件的光谱，行 = 电压点、列 = 波长
+fn spectra_of(d: usize) -> Vec<Vec<f64>> {
+    (0..3).map(|v| (0..4).map(|w| intensity(d, v, w)).collect()).collect()
+}
+
+fn row_of(label: &'static str, values: &[f64]) -> Vec<Option<Val>> {
+    std::iter::once(Some(T(label))).chain(values.iter().map(|v| Some(N(*v)))).collect()
+}
+
+/// 行 = 电压点：首行是波长轴
+fn voltage_sheet(d: usize) -> Sheet {
+    let mut sheet = vec![row_of("WL", &WAVELENGTH)];
+    for v in 0..3 {
+        sheet.push(row_of("V", &(0..4).map(|w| intensity(d, v, w)).collect::<Vec<_>>()));
+    }
+    sheet
+}
+
+/// 行 = 波长点：首行是表头，其后每行 = 波长 + 各电压点的强度（与旧格式光谱 sheet 同形）
+fn wavelength_sheet(d: usize) -> Sheet {
+    let mut sheet = vec![row_of("WL", &[0.0; 3])];
+    for (w, wavelength) in WAVELENGTH.iter().enumerate() {
+        let mut row = vec![Some(N(*wavelength))];
+        row.extend((0..3).map(|v| Some(N(intensity(d, v, w)))));
+        sheet.push(row);
+    }
+    sheet
+}
+
+fn external_container() -> Json {
+    serde_json::json!({ "kind": "external_file", "reader": { "kind": "text", "delimiter": "," } })
+}
+
+fn spectra_config(axis: &str, split: Json, coordinate: Json) -> Json {
+    let mut config = base_config();
+    config["spectra"] = serde_json::json!({
+        "container": external_container(),
+        "locate": { "strategy": "name_pattern", "stem_glob": "*spc" },
+        "axis": axis,
+        "device_split": split,
+        "coordinate": coordinate
+    });
+    config
+}
+
+/// 行 = 电压点的文本：首行波长轴，其后每行一个电压点（现有新格式的形态）
+fn voltage_csv() -> String {
+    let mut text = String::from("Site,V,400,410,420,430");
+    for d in 0..2 {
+        for v in 0..3 {
+            text += &format!("\nSite{},{},", d + 1, v);
+            text += &(0..4).map(|w| intensity(d, v, w).to_string()).collect::<Vec<_>>().join(",");
+        }
+    }
+    text + "\n"
+}
+
+/// 行 = 波长点的文本：首行表头，其后每行 = 波长 + 各器件各电压点的强度
+fn wavelength_csv(devices: usize) -> String {
+    let mut text = String::from("WL");
+    for d in 0..devices {
+        for _ in 0..3 {
+            text += &format!(",S{}", d + 1);
+        }
+    }
+    for (w, wavelength) in WAVELENGTH.iter().enumerate() {
+        text += &format!("\n{wavelength}");
+        for d in 0..devices {
+            for v in 0..3 {
+                text += &format!(",{}", intensity(d, v, w));
+            }
+        }
+    }
+    text + "\n"
+}
+
+fn assert_spectra(chip: &Chip) {
+    let first = chip.devices[0].as_ref().unwrap();
+    let second = chip.devices[1].as_ref().unwrap();
+    assert_eq!(first.wavelength.to_vec(), WAVELENGTH);
+    assert_eq!(second.wavelength.to_vec(), WAVELENGTH);
+    assert_eq!(first.spectra, spectra_of(0));
+    assert_eq!(second.spectra, spectra_of(1));
+}
+
+#[test]
+fn paired_grids_support_both_axes() {
+    let dir = unique_temp_dir("p05_spc_grids");
+    let rows = stacked();
+    let per_grid = serde_json::json!({ "type": "per_grid" });
+    let cases: [(&str, Sheet, Sheet, &str, Json); 2] = [
+        ("voltage", voltage_sheet(0), voltage_sheet(1), "rows_voltage", serde_json::json!({ "axis_row": 0, "skip_fields": 1, "data_start_row": 1 })),
+        ("wavelength", wavelength_sheet(0), wavelength_sheet(1), "rows_wavelength", serde_json::json!({ "axis_column": 0, "skip_fields": 1, "data_start_row": 1 })),
+    ];
+    for (name, first, second, axis, coordinate) in &cases {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_workbook(&sub, "c1", &[("Data", &rows), ("D1", first), ("D2", second)]);
+        let mut config = base_config();
+        config["spectra"] = serde_json::json!({
+            "container": { "kind": "same_file_grids", "from_index": 1 },
+            "axis": axis,
+            "device_split": per_grid,
+            "coordinate": coordinate
+        });
+        let (chip, warning) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(warning, None, "{name}");
+        assert_spectra(&chip);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn external_file_supports_both_axes() {
+    let dir = unique_temp_dir("p05_spc_external");
+    let cases: [(&str, String, &str, Json, Json); 2] = [
+        (
+            "voltage",
+            voltage_csv(),
+            "rows_voltage",
+            serde_json::json!({ "type": "per_row_group", "group_size": "voltage_points" }),
+            serde_json::json!({ "axis_row": 0, "skip_fields": 2, "data_start_row": 1 }),
+        ),
+        (
+            "wavelength",
+            wavelength_csv(2),
+            "rows_wavelength",
+            serde_json::json!({ "type": "per_column_group", "group_size": "voltage_points" }),
+            serde_json::json!({ "axis_column": 0, "skip_fields": 1, "data_start_row": 1 }),
+        ),
+    ];
+    for (name, text, axis, split, coordinate) in &cases {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_sheet(&sub, "c1", &stacked());
+        std::fs::write(sub.join("c1_spc.csv"), text).unwrap();
+        let (chip, warning) = parse_with(&spectra_config(axis, split.clone(), coordinate.clone()), &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(warning, None, "{name}");
+        assert_spectra(&chip);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn single_device_table() {
+    // 性能只有一个器件，光谱表整体是它的：行是电压点、行是波长点两种存法结果相同
+    let dir = unique_temp_dir("p05_spc_single");
+    let rows: Vec<Vec<Option<Val>>> = std::iter::once(titles()).chain((0..3).map(|i| record(1, i))).collect();
+    let cases: [(&str, String, &str, Json); 2] = [
+        ("voltage", voltage_csv().lines().take(4).map(|l| format!("{l}\n")).collect(), "rows_voltage", serde_json::json!({ "axis_row": 0, "skip_fields": 2, "data_start_row": 1 })),
+        ("wavelength", wavelength_csv(1), "rows_wavelength", serde_json::json!({ "axis_column": 0, "skip_fields": 1, "data_start_row": 1 })),
+    ];
+    for (name, text, axis, coordinate) in &cases {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_sheet(&sub, "c1", &rows);
+        std::fs::write(sub.join("c1_spc.csv"), text).unwrap();
+        let config = spectra_config(axis, serde_json::json!({ "type": "single" }), coordinate.clone());
+        let (chip, warning) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(warning, None, "{name}");
+        let first = chip.devices[0].as_ref().unwrap();
+        assert_eq!(first.wavelength.to_vec(), WAVELENGTH);
+        assert_eq!(first.spectra, spectra_of(0));
+        assert!(chip.devices[1..].iter().all(Option::is_none));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn column_group_mismatch_warns() {
+    // 行是波长点时按列分组：列数必须等于"器件数 × 电压点数"，少一列都不行
+    let dir = unique_temp_dir("p05_spc_mismatch");
+    let path = write_sheet(&dir, "c1", &stacked());
+    // 只有第 1 个器件的 3 列
+    let text = wavelength_csv(1);
+    std::fs::write(dir.join("c1_spc.csv"), &text).unwrap();
+    let config = spectra_config(
+        "rows_wavelength",
+        serde_json::json!({ "type": "per_column_group", "group_size": "voltage_points" }),
+        serde_json::json!({ "axis_column": 0, "skip_fields": 1, "data_start_row": 1 }),
+    );
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning.as_deref(), Some("c1 光谱文件不匹配"));
+    assert!(chip.devices[0].as_ref().unwrap().wavelength.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
