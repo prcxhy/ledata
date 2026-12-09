@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 #[command(
     name = "ledata-cli",
     version,
-    about = "LED 器件测试数据提取（xlsx），与 LEData GUI 同一解析核心",
+    about = "LED 器件测试数据提取（xlsx / xls / xlsm / xlsb / ods / tsv），与 LEData GUI 同一解析核心",
     after_help = "退出码: 0 成功 / 1 数据类失败 / 2 用法错误"
 )]
 struct Args {
-    /// xlsx 数据文件或目录（自动识别，等价 GUI"打开文件/打开文件夹"）
+    /// 数据文件（xlsx / xls / xlsm / xlsb / ods / tsv）或目录（自动识别，等价 GUI"打开文件/打开文件夹"）
     path: String,
 
     /// 指定电压：摘要中附加各器件在 V 处匹配的光谱段；--csv spectra 用其匹配索引

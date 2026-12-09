@@ -1,5 +1,11 @@
 use tauri::{AppHandle, Emitter, EventTarget};
 
+/// 打开对话框里的文件类型：内置配置能打开哪些扩展名，对话框就列出哪些
+#[tauri::command]
+pub fn supported_extensions() -> Vec<String> {
+    ledata_core::supported_extensions()
+}
+
 /// GUI 打开单文件：返回 (JSON, warning)，前端 invoke 契约与重构前完全一致
 #[tauri::command]
 pub fn open_one_file(path: String) -> Result<(String, Option<String>), String> {

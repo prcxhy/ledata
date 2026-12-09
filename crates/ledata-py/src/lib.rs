@@ -309,7 +309,8 @@ impl DirResultPy {
     }
 }
 
-/// 解析单个 xlsx（先旧格式后新格式自动回退）；返回 (Chip, warning)
+/// 解析单个数据文件（电子表格 xlsx / xls / xlsm / xlsb / ods，或受支持的文本格式），按内置格式自动识别；
+/// 返回 (Chip, warning)
 #[pyfunction]
 fn parse_file(py: Python<'_>, path: String) -> PyResult<(ChipPy, Option<String>)> {
     validate_file_path(&path)?;
@@ -319,7 +320,7 @@ fn parse_file(py: Python<'_>, path: String) -> PyResult<(ChipPy, Option<String>)
     Ok((ChipPy { inner: chip }, warning))
 }
 
-/// 解析目录下全部 xlsx（并行）；chips 为空时抛 NoSupportedDataError
+/// 解析目录下全部受支持的数据文件（并行）；chips 为空时抛 NoSupportedDataError
 #[pyfunction]
 fn parse_dir(py: Python<'_>, path: String) -> PyResult<DirResultPy> {
     validate_dir_path(&path)?;

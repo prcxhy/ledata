@@ -279,11 +279,13 @@ watch(MappingModeIndex, newIndex => {
 }, {immediate: true});
 
 async function openDataFile() {
+  // 文件类型跟随后端支持的格式（内置配置决定），新增格式不必改这里
+  const extensions = await invoke<string[]>('supported_extensions');
   let filePath = await open({
     multiple: false,
     filters: [{
       name: '器件数据',
-      extensions: ['xlsx']
+      extensions
     }]
   });
 
