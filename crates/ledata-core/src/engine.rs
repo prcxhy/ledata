@@ -401,7 +401,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_table_mirrors_legacy_split() {
+    fn text_table_split_rules() {
         let text = "SiteNumber,Voltage(V),200.5,201.5\r\nSite1,0.0,1.5,2.5\r\nSite1,0.2,3.5,x\r\n";
         let table = read_text_table(text, 2).unwrap();
         assert_eq!(table.wavelength, vec![200.5, 201.5]);

@@ -9,9 +9,6 @@ pub mod grid;
 pub mod model;
 pub mod ops;
 
-#[cfg(test)]
-mod legacy;
-
 pub use consumer::{
     chip_spectra_at, device_spectrum_at, nearest_voltage_index, matches_site, ChipSummary,
     DeviceSummary, SpectraSummary, SpectrumPoint,
