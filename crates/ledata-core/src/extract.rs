@@ -1,13 +1,15 @@
 //! 解析入口：发现数据文件，交给配置化引擎。
 //! 对外行为与文案不变：单文件解析、目录批量解析、三类错误文案。
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::builtin;
-use crate::engine::{self, DirEntry, FileContext};
+use crate::engine::{self, DirEntry, FileContext, Parsed};
 use crate::error::CoreError;
+use crate::format::FormatConfig;
 use crate::model::Chip;
 
 /// 目录批量解析结果；warnings/errors 与 GUI 弹窗/事件的文案逐字一致
@@ -23,19 +25,23 @@ pub fn parse_file(path: &Path) -> Result<(Chip, Option<String>), CoreError> {
     let file_name = file_name_of(path);
     let dir = list_dir(parent_of(path)).unwrap_or_default();
     let ctx = FileContext { path, stem: engine::stem_of(&file_name), file_name, dir: &dir };
-    engine::parse(&ctx, builtin::configs()).map_err(|()| CoreError::UnsupportedFormat { file: ctx.stem.clone() })
+    engine::parse(&ctx, builtin::configs()).map(|parsed| (parsed.chip, parsed.warning)).map_err(|()| CoreError::UnsupportedFormat { file: ctx.stem.clone() })
 }
 
 /// 对应 GUI `open_path`：目录批量解析（事件 emit 由宿主 GUI 层完成）
 pub fn parse_dir(path: &Path) -> Result<DirOutcome, CoreError> {
+    parse_dir_with(path, builtin::configs())
+}
+
+/// 用给定的配置做目录批量解析：文件名落在某份配置 `files.include` 里的都是候选
+pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcome, CoreError> {
     let entries = list_dir(path).ok_or(CoreError::EmptyDir)?;
-    let configs = builtin::configs();
     let candidates: Vec<&DirEntry> = entries.iter().filter(|entry| configs.iter().any(|c| c.files.matches(&entry.file_name))).collect();
     if candidates.is_empty() {
         return Err(CoreError::EmptyDir);
     }
 
-    let results: Vec<Result<(Chip, Option<String>), ()>> = candidates
+    let results: Vec<Result<Parsed, ()>> = candidates
         .par_iter()
         .map(|entry| {
             let ctx = FileContext { path: &entry.path, stem: engine::stem_of(&entry.file_name), file_name: entry.file_name.clone(), dir: &entries };
@@ -43,14 +49,20 @@ pub fn parse_dir(path: &Path) -> Result<DirOutcome, CoreError> {
         })
         .collect();
 
+    // 被某个芯片当作光谱读过的文件是附属文件：不再当主数据文件，它的解析结果与报错都不要
+    let consumed: HashSet<PathBuf> = results.iter().flatten().flat_map(|parsed| parsed.spectra_files.iter().cloned()).collect();
+
     let mut outcome = DirOutcome { chips: Vec::new(), warnings: Vec::new(), errors: Vec::new() };
     for (entry, result) in candidates.iter().zip(results) {
+        if consumed.contains(&entry.path) {
+            continue;
+        }
         match result {
-            Ok((chip, Some(warning))) => {
+            Ok(Parsed { chip, warning: Some(warning), .. }) => {
                 outcome.chips.push(chip);
                 outcome.warnings.push(warning);
             }
-            Ok((chip, None)) => outcome.chips.push(chip),
+            Ok(Parsed { chip, warning: None, .. }) => outcome.chips.push(chip),
             Err(()) => outcome.errors.push(engine::stem_of(&entry.file_name) + " 表格的格式不受支持"),
         }
     }

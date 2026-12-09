@@ -28,7 +28,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// 行块切分：首格为空的行是分隔行/// 首格为空的行是分隔行；`trim` 为真时，只含空白的文本格也算
+/// 行块切分：首格为空的行是分隔行；`trim` 为真时，只含空白的文本格也算
 pub fn blank_first_cell(grid: &Grid, row: usize, trim: bool) -> bool {
     match grid.cell(row, 0) {
         Cell::Empty => true,

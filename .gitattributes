@@ -1,0 +1,6 @@
+# 电子表格是二进制（测试夹具），不做换行符转换
+*.xls binary
+*.xlsx binary
+*.xlsb binary
+*.xlsm binary
+*.ods binary

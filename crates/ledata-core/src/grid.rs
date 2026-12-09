@@ -42,7 +42,7 @@ impl Cell {
 /// 一个网格：电子表格的一个 sheet，或文本文件的一节
 #[derive(Debug, Clone, Default)]
 pub struct Grid {
-    /// sheet 名；文本网格为 None
+    /// sheet 名，或文本文件的节标题；没有名字时为 None
     pub name: Option<String>,
     /// 每行等宽，越界的位置视为空单元格
     pub rows: Vec<Vec<Cell>>,

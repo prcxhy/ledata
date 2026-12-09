@@ -1,6 +1,6 @@
 {
   "name": "xpqy-rowblocks",
-  "files": { "include": ["*.xlsx"] },
+  "files": { "include": ["*.xlsx", "*.xls", "*.xlsm", "*.xlsb", "*.ods"] },
   "reader": { "kind": "spreadsheet" },
   "match": { "min_rows": 2 },
   "chip_name": { "source": "filename_parts", "separator": ",", "index": 2 },

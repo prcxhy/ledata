@@ -47,15 +47,93 @@ pub enum DeviceKind {
     Infrared,
 }
 
+/// 读取器，由配置声明。电子表格按扩展名分派（xlsx / xls / xlsm / xlsb / ods）
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileReader {
     Spreadsheet,
-    Text {
-        delimiter: String,
-        #[serde(default)]
-        encoding: Encoding,
-    },
+    Text(TextOptions),
+}
+
+/// 文本读取器的参数（读取层 L2–L6）
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextOptions {
+    /// 分列方式：单个字符（如 ","、"\t"、";"、"|"）按该字符切，字段可以带引号；
+    /// `"whitespace"` 按空白切、连续空白算一个；多个字符按该字符串切
+    pub delimiter: String,
+    #[serde(default)]
+    pub encoding: Encoding,
+    /// 跳过文件开头的行数（设备信息、日期）
+    #[serde(default)]
+    pub skip_lines: usize,
+    /// 以这段文字开头的行整行忽略
+    #[serde(default)]
+    pub comment_prefix: Option<String>,
+    /// 多节（多个网格）怎么切
+    #[serde(default)]
+    pub sections: Sections,
+    /// 数字怎么认
+    #[serde(default)]
+    pub numbers: Numbers,
+    /// 字段是否可以带引号。数据里的引号不是字段界定符（例如英寸记号）时关掉
+    #[serde(default = "yes")]
+    pub quotes: bool,
+}
+
+impl FileReader {
+    /// 读取器参数自检；`path` 是报错时的字段路径
+    pub fn check(&self, path: &str) -> Result<(), ConfigError> {
+        match self {
+            FileReader::Spreadsheet => Ok(()),
+            FileReader::Text(options) => options.check(path),
+        }
+    }
+}
+
+impl TextOptions {
+    fn check(&self, path: &str) -> Result<(), ConfigError> {
+        if self.delimiter.is_empty() {
+            return Err(format!("{path}.delimiter：分列方式不能为空"));
+        }
+        if self.numbers.decimal_comma && self.numbers.thousands_separator.as_deref() == Some(",") {
+            return Err(format!("{path}.numbers：小数点是逗号时，千分位分隔符不能再是逗号（例如千分位用 \".\"）"));
+        }
+        Ok(())
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// 文本文件怎么分成多个网格（文本版的"多 Sheet"）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "split", rename_all = "snake_case")]
+pub enum Sections {
+    /// 整个文件是一个网格
+    #[default]
+    None,
+    /// 空行分节，连续空行只算一个分隔
+    BlankLine,
+    /// 以 `prefix` 开头的行是节标题：标题行起一节，整行（去首尾空白）是网格名；第一个标题之前的内容忽略
+    Heading { prefix: String },
+}
+
+/// 文本里的数字怎么认。默认就是 Rust 标准解析（与电子表格、光谱 CSV 一致），其余都是显式开启的扩展
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Numbers {
+    /// 取数值前先去掉字段首尾的空白
+    pub trim: bool,
+    /// 小数点是逗号：`1,5` 即 1.5
+    pub decimal_comma: bool,
+    /// 千分位分隔符，出现即去掉
+    pub thousands_separator: Option<String>,
+    /// `D` 指数：`1.5D+03` 即 1.5e3（大小写均可）
+    pub d_exponent: bool,
+    /// 表示"没有值"的记号，按空单元格处理
+    pub null_markers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -597,15 +675,28 @@ impl Match {
     }
 }
 
+/// 哪些文件归这份配置解析（文件名通配，不区分大小写）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Files {
+    /// 主数据文件的文件名通配
     pub include: Vec<String>,
+    /// 从 include 里再排除的文件名通配：附属文件（例如独立的光谱文件）不当作主数据文件
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 impl Files {
     pub fn matches(&self, file_name: &str) -> bool {
-        self.include.iter().any(|pattern| ops::wildcard_match(pattern, file_name))
+        // Windows、macOS 的文件名不区分大小写，通配也照此办理
+        let file_name = file_name.to_lowercase();
+        self.include.iter().any(|pattern| ops::wildcard_match(&pattern.to_lowercase(), &file_name))
+            && !self.exclude.iter().any(|pattern| ops::wildcard_match(&pattern.to_lowercase(), &file_name))
+    }
+
+    /// include 里 `*.扩展名` 形式的通配对应的扩展名；其他形式的通配不产生扩展名
+    pub fn extensions(&self) -> impl Iterator<Item = &str> {
+        self.include.iter().filter_map(|pattern| pattern.strip_prefix("*."))
     }
 }
 
@@ -759,6 +850,7 @@ impl FormatConfig {
 
     /// 维度之间的组合合法性
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.reader.check("reader")?;
         let perf = &self.performance;
         match perf.layout.kind {
             LayoutKind::ColumnBands => {
@@ -833,15 +925,10 @@ impl FormatConfig {
                 }
             }
             Container::ExternalFile { reader } => {
-                let FileReader::Text { delimiter, encoding } = reader else {
-                    return Err("spectra.container.reader：external_file 容器当前只支持文本文件（kind = text）".into());
-                };
-                if *delimiter != "," {
-                    return Err("spectra.container.reader.delimiter：当前版本只支持 \",\"".into());
+                if !matches!(reader, FileReader::Text(_)) {
+                    return Err("spectra.container.reader：external_file 容器放的是文本文件（kind = text）".into());
                 }
-                if *encoding != Encoding::Utf8 {
-                    return Err("spectra.container.reader.encoding：当前版本只支持 utf8".into());
-                }
+                reader.check("spectra.container.reader")?;
                 let Some(locate) = &spectra.locate else {
                     return Err("spectra.locate：external_file 容器必须指定光谱文件的定位方式".into());
                 };
@@ -856,6 +943,10 @@ impl FormatConfig {
                             return Err("spectra.locate.extensions：same_stem 定位必须给出光谱文件的扩展名（否则和数据文件分不开）".into());
                         }
                     }
+                }
+                // 独立文件一节一个器件时，读取器得先把文件分节
+                if spectra.device_split.kind == DeviceSplitKind::PerGrid && matches!(reader, FileReader::Text(TextOptions { sections: Sections::None, .. })) {
+                    return Err("spectra.container.reader.sections：光谱按 per_grid 切分（一节一个器件）时，读取器要能把文件分节，例如 { \"split\": \"blank_line\" }".into());
                 }
             }
         }
@@ -884,9 +975,6 @@ impl FormatConfig {
             let grouped = matches!(kind, DeviceSplitKind::PerRowGroup | DeviceSplitKind::PerColumnGroup);
             if grouped && spectra.device_split.group_size.is_none() {
                 return Err("spectra.device_split.group_size：per_row_group / per_column_group 必须给出每个器件的点数（voltage_points 或数字）".into());
-            }
-            if kind == DeviceSplitKind::PerGrid && !matches!(spectra.container, Container::SameFileGrids { .. } | Container::SameGridRegion { .. }) {
-                return Err("spectra.device_split：per_grid 只用于 same_file_grids（每个光谱网格一个器件）或同表区域；独立文件请用 per_row_group、per_column_group 或 single".into());
             }
         }
         if let Some(window) = spectra.window {
@@ -1003,9 +1091,30 @@ mod tests {
 
     #[test]
     fn external_spectra_requirements() {
+        let base = performance(&[ROW_BANDS_OK, FIELDS, NAME]);
         let external = "\"spectra\": { \"container\": { \"kind\": \"external_file\", \"reader\": { \"kind\": \"text\", \"delimiter\": \",\" } } }";
-        let err = parse(&format!("{}, {external}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
+        let err = parse(&format!("{base}, {external}")).unwrap_err();
         assert!(err.starts_with("spectra.locate"), "{err}");
+        // 外部光谱文件：给定了定位方式；`split` 是器件切分，`reader` 是文本读取器的其余参数
+        let spectra = |split: &str, reader: &str| {
+            format!("\"spectra\": {{ \"container\": {{ \"kind\": \"external_file\", \"reader\": {{ \"kind\": \"text\", {reader} }} }}, \"locate\": {{ \"strategy\": \"name_pattern\", \"stem_glob\": \"{{stem}}_spc\" }}, \"device_split\": {{ \"type\": \"{split}\" }}, \"coordinate\": {{ \"axis_row\": 0 }} }}")
+        };
+        // 一节一个器件（per_grid）：读取器要能分节；整份一张表则不必
+        let err = parse(&format!("{}, {}", base, spectra("per_grid", "\"delimiter\": \",\""))).unwrap_err();
+        assert!(err.starts_with("spectra.container.reader.sections"), "{err}");
+        assert!(err.contains("per_grid"), "{err}");
+        let sectioned = spectra("per_grid", "\"delimiter\": \",\", \"sections\": { \"split\": \"blank_line\" }");
+        assert!(parse(&format!("{base}, {sectioned}")).is_ok());
+        let single = spectra("single", "\"delimiter\": \",\"");
+        assert!(parse(&format!("{base}, {single}")).is_ok());
+        // 文本读取器参数：分列方式不能为空；小数逗号与千分位逗号冲突
+        let empty = spectra("single", "\"delimiter\": \"\"");
+        let err = parse(&format!("{base}, {empty}")).unwrap_err();
+        assert!(err.starts_with("spectra.container.reader.delimiter"), "{err}");
+        let numbers = "\"reader\": { \"kind\": \"text\", \"delimiter\": \";\", \"numbers\": { \"decimal_comma\": true, \"thousands_separator\": \",\" } }";
+        let whole = format!("{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"] }}, {numbers}, {base} }}");
+        let err = FormatConfig::parse(&whole).unwrap_err();
+        assert!(err.starts_with("reader.numbers"), "{err}");
     }
 
     #[test]

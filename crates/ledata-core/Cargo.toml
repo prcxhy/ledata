@@ -9,9 +9,12 @@ edition = "2021"
 serde = { workspace = true }
 serde_json = { workspace = true }
 calamine = { workspace = true }
+csv = { workspace = true }
+encoding_rs = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+encoding_rs = { workspace = true }
 rust_xlsxwriter = "0.99"
 serde_json = { workspace = true }

@@ -1,6 +1,6 @@
-//! 方向与定位泛化（方案 P0.5）。
-//! 同一份逻辑数据用不同的块布局 × 记录方向、光谱轴向、文件组织形式存放，解析结果必须相同。
-//! 这些格式没有内置配置，测试直接把配置交给引擎。
+//! 方向与定位泛化（方案 P0.5）、文本读取器与文件发现（方案 P0.6）。
+//! 同一份逻辑数据用不同的块布局 × 记录方向、光谱轴向、文件组织形式、分列方式与编码存放，解析结果必须相同。
+//! 这些格式大多没有内置配置，测试直接把配置交给引擎。
 
 mod common;
 
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use common::*;
 use ledata_core::engine::{self, DirEntry, FileContext};
 use ledata_core::format::FormatConfig;
-use ledata_core::Chip;
+use ledata_core::{Chip, parse_dir, parse_dir_with, parse_file};
 
 // ---------- 工具 ----------
 
@@ -27,7 +27,7 @@ fn parse_with(config: &Json, path: &Path) -> Result<(Chip, Option<String>), Stri
     dir.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
     let ctx = FileContext { path, file_name: file_name.clone(), stem: engine::stem_of(&file_name), dir: &dir };
-    engine::parse(&ctx, std::slice::from_ref(&config)).map_err(|_| "配置不适用或数据不合该格式".to_string())
+    engine::parse(&ctx, std::slice::from_ref(&config)).map(|parsed| (parsed.chip, parsed.warning)).map_err(|_| "配置不适用或数据不合该格式".to_string())
 }
 
 /// 基础配置：电子表格、行块布局、记录沿行、按下标定位字段、无光谱。
@@ -612,43 +612,53 @@ fn by_header_config() -> Json {
     config
 }
 
+/// 列序打乱：表头 [Site, EQE, 亮度, 电压, 电流]，记录照此顺序；器件之间空一行
+fn shuffled_blocks() -> Sheet {
+    let mut sheet = vec![titles_shuffled()];
+    for d in 1..=2 {
+        if d == 2 {
+            sheet.push(vec![None; 5]);
+        }
+        for i in 0..3 {
+            sheet.push(record_shuffled(d, i));
+        }
+    }
+    sheet
+}
+
+/// 每个器件块各带一行表头，而且两块的列序不同（块之间没有空行）
+fn per_block_headers() -> Sheet {
+    let mut sheet = vec![titles_full()];
+    sheet.extend((0..3).map(|i| record(1, i)));
+    sheet.push(titles_shuffled());
+    sheet.extend((0..3).map(|i| record_shuffled(2, i)));
+    sheet
+}
+
+/// 左右并排，两个列块的表头列序不同
+fn side_by_side_mixed() -> Sheet {
+    let mut sheet = vec![titles_full().into_iter().chain(titles_shuffled()).collect()];
+    for i in 0..3 {
+        sheet.push(record(1, i).into_iter().chain(record_shuffled(2, i)).collect());
+    }
+    sheet
+}
+
 #[test]
 fn fields_located_by_header_text() {
     let dir = unique_temp_dir("p05_header_text");
     let expected = json(&expected_chip());
-    // 列序打乱
-    let mut shuffled = vec![titles_shuffled()];
-    for d in 1..=2 {
-        if d == 2 {
-            shuffled.push(vec![None; 5]);
-        }
-        for i in 0..3 {
-            shuffled.push(record_shuffled(d, i));
-        }
-    }
-    // 每个器件块各带一行表头，而且两块的列序不同
-    let mut per_block = vec![titles_full()];
-    per_block.extend((0..3).map(|i| record(1, i)));
-    per_block.push(titles_shuffled());
-    per_block.extend((0..3).map(|i| record_shuffled(2, i)));
-    // 左右并排，两个列块的表头列序不同
-    let mut side_by_side_mixed = vec![titles_full().into_iter().chain(titles_shuffled()).collect()];
-    for i in 0..3 {
-        side_by_side_mixed.push(record(1, i).into_iter().chain(record_shuffled(2, i)).collect());
-    }
-    // 横向记录：把上面三种整体转置，表头成为最左一列
-    let shuffled_columns = transpose(&shuffled);
-    let per_block_columns = transpose(&per_block);
-    let side_by_side_columns = transpose(&side_by_side_mixed);
+    // 横向记录：把三种形态整体转置，表头成为最左一列
+    let transposed = [transpose(&shuffled_blocks()), transpose(&per_block_headers()), transpose(&side_by_side_mixed())];
     let bands = serde_json::json!({ "type": "row_bands", "separator": { "type": "blank_line" } });
     let side = serde_json::json!({ "type": "column_bands", "band_width": 5 });
     let cases: [(&str, Sheet, Json, &str); 6] = [
-        ("shuffled", shuffled, bands.clone(), "along_rows"),
-        ("per_block", per_block, bands.clone(), "along_rows"),
-        ("side_by_side", side_by_side_mixed, side.clone(), "along_rows"),
-        ("shuffled_columns", shuffled_columns, bands.clone(), "along_columns"),
-        ("per_block_columns", per_block_columns, bands, "along_columns"),
-        ("side_by_side_columns", side_by_side_columns, side, "along_columns"),
+        ("shuffled", shuffled_blocks(), bands.clone(), "along_rows"),
+        ("per_block", per_block_headers(), bands.clone(), "along_rows"),
+        ("side_by_side", side_by_side_mixed(), side.clone(), "along_rows"),
+        ("shuffled_columns", transposed[0].clone(), bands.clone(), "along_columns"),
+        ("per_block_columns", transposed[1].clone(), bands, "along_columns"),
+        ("side_by_side_columns", transposed[2].clone(), side, "along_columns"),
     ];
     for (name, sheet, layout, axis) in &cases {
         let sub = dir.join(name);
@@ -682,5 +692,366 @@ fn spectra_located_by_same_stem() {
     let (chip, warning) = parse_with(&config, &path).unwrap();
     assert_eq!(warning, None);
     assert_spectra(&chip);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- P0.6 文本读取器与文件发现 ----------
+
+/// 网格速记 → 文本：每行的格子用 `delimiter` 连接，行尾的空格子去掉；整行为空的行是空行
+fn sheet_text(sheet: &Sheet, delimiter: &str) -> String {
+    let lines: Vec<String> = sheet
+        .iter()
+        .map(|row| {
+            let mut cells: Vec<String> = row
+                .iter()
+                .map(|cell| match cell {
+                    Some(T(text)) => text.to_string(),
+                    Some(N(value)) => value.to_string(),
+                    None => String::new(),
+                })
+                .collect();
+            while cells.last().is_some_and(|cell| cell.is_empty()) {
+                cells.pop();
+            }
+            cells.join(delimiter)
+        })
+        .collect();
+    lines.join("\n") + "\n"
+}
+
+/// 文本格式的配置：性能文件是 `*.extension`、按 `delimiter` 分列；其余同 base_config()
+fn text_config(delimiter: &str, extension: &str) -> Json {
+    let mut config = base_config();
+    config["files"]["include"] = serde_json::json!([format!("*.{extension}")]);
+    config["reader"] = serde_json::json!({ "kind": "text", "delimiter": delimiter });
+    config
+}
+
+/// 在 `dir` 里写一个文本文件并解析
+fn parse_text(config: &Json, dir: &Path, name: &str, extension: &str, bytes: &[u8]) -> Result<(Chip, Option<String>), String> {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("{name}.{extension}"));
+    std::fs::write(&path, bytes).unwrap();
+    parse_with(config, &path)
+}
+
+/// 行 = 电压点的文本，只含器件 `d`：首行波长轴，其后每行一个电压点
+fn voltage_csv_of(d: usize) -> String {
+    let mut text = String::from("Site,V,400,410,420,430");
+    for v in 0..3 {
+        text += &format!("\nSite{},{},", d + 1, v);
+        text += &(0..4).map(|w| intensity(d, v, w).to_string()).collect::<Vec<_>>().join(",");
+    }
+    text + "\n"
+}
+
+#[test]
+fn text_delimiters_and_layouts() {
+    // 同一份逻辑数据：5 种分列方式 × 5 种表格形态 × 2 种记录方向，结果都必须与电子表格版相同
+    let dir = unique_temp_dir("p06_text_layouts");
+    let bands = serde_json::json!({ "type": "row_bands", "separator": { "type": "blank_line" } });
+    let side = serde_json::json!({ "type": "column_bands", "band_width": 5 });
+    // （形态, 表格, 块布局, 字段定位）
+    let layouts: [(&str, Sheet, Json, &str); 5] = [
+        ("stacked", stacked(), bands.clone(), "index"),
+        ("side_by_side", side_by_side(), side.clone(), "index"),
+        ("shuffled", shuffled_blocks(), bands.clone(), "header"),
+        ("per_block", per_block_headers(), bands.clone(), "header"),
+        ("mixed", side_by_side_mixed(), side, "header"),
+    ];
+    // （分列方式, 扩展名）：单字符走 csv，whitespace 连续空白算一个，多字符按字符串切
+    let delimiters: [(&str, &str); 5] = [(",", "csv"), ("\t", "tsv"), ("whitespace", "txt"), (";", "csv"), ("::", "dat")];
+    let header_fields = serde_json::json!({ "locator": "by_header_text", "u": "volt", "j": "curr", "luminance": "lum", "eqe": "eqe" });
+    let expected = json(&expected_chip());
+    for (shape, sheet, layout, locator) in &layouts {
+        for axis in ["along_rows", "along_columns"] {
+            // 空白分列的文本表示不了空字段。横向记录的行块布局靠"一列空格子"分隔器件块，
+            // 写成空白分列就塌在一起了，这种文件不存在，不必测
+            let blank_separated = matches!(*shape, "stacked" | "shuffled");
+            let sheet = if axis == "along_columns" { transpose(sheet) } else { sheet.clone() };
+            for (n, (delimiter, extension)) in delimiters.iter().enumerate() {
+                if *delimiter == "whitespace" && axis == "along_columns" && blank_separated {
+                    continue;
+                }
+                let sub = dir.join(format!("{shape}_{axis}_{n}"));
+                let mut config = text_config(delimiter, extension);
+                config["performance"]["layout"] = layout.clone();
+                config["performance"]["record_axis"] = serde_json::json!(axis);
+                if *locator == "header" {
+                    config["performance"]["fields"] = header_fields.clone();
+                }
+                // 配置里的 "whitespace" 是关键字：文本里用连续两个空格，顺便验证连续空白算一个
+                let separator = if *delimiter == "whitespace" { "  " } else { delimiter };
+                let bytes = sheet_text(&sheet, separator);
+                let (chip, warning) = parse_text(&config, &sub, "c1", extension, bytes.as_bytes())
+                    .unwrap_or_else(|e| panic!("{shape} {axis} {delimiter:?}：{e}\n{config}\n{bytes:?}"));
+                assert_eq!(warning, None, "{shape} {axis} {delimiter:?}");
+                assert_eq!(json(&chip), expected, "{shape} {axis} {delimiter:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn text_file_header_comments_and_summary_row() {
+    // 文件头两行（设备、日期）、注释行、表尾的统计行；中文内容按 UTF-8、GBK、UTF-16 存放
+    let dir = unique_temp_dir("p06_text_header");
+    let mut text = String::from("设备：XP-EQE1.1\n日期：2026-12-09\n# 操作员：张三\n");
+    text.push_str(&sheet_text(&stacked(), ","));
+    text.push_str("# 下面是统计行\nMax,2,0.2,22,7\n");
+    let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+    utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let gbk = encoding_rs::GBK.encode(&text).0.into_owned();
+    let expected = json(&expected_chip());
+    // （编码配置, 文件的编码, 字节）
+    let cases: [(&str, &str, Vec<u8>); 4] = [
+        ("auto", "utf8", text.as_bytes().to_vec()),
+        ("auto", "gbk", gbk.clone()),
+        ("auto", "utf16", utf16),
+        ("gbk", "gbk", gbk.clone()),
+    ];
+    for (encoding, label, bytes) in &cases {
+        let mut config = text_config(",", "csv");
+        config["reader"] = serde_json::json!({ "kind": "text", "delimiter": ",", "encoding": encoding, "skip_lines": 2, "comment_prefix": "#", "numbers": { "trim": true } });
+        config["performance"]["data"] = serde_json::json!({ "stop_keywords": ["Max"] });
+        let (chip, warning) = parse_text(&config, &dir.join(format!("{encoding}_{label}")), "c1", "csv", bytes).unwrap_or_else(|e| panic!("{encoding}/{label}：{e}"));
+        assert_eq!(warning, None, "{encoding}/{label}");
+        assert_eq!(json(&chip), expected, "{encoding}/{label}");
+    }
+    // 配置写 utf8 而文件是 GBK：解不出，这份配置不适用
+    let error = parse_text(&text_config(",", "csv"), &dir.join("wrong_encoding"), "c1", "csv", &gbk).unwrap_err();
+    assert_eq!(error, "配置不适用或数据不合该格式");
+    // 不设终止规则：统计行被并进最后一个器件
+    let mut config = text_config(",", "csv");
+    config["reader"]["skip_lines"] = serde_json::json!(2);
+    config["reader"]["comment_prefix"] = serde_json::json!("#");
+    let (chip, _) = parse_text(&config, &dir.join("no_rule"), "c1", "csv", text.as_bytes()).unwrap();
+    assert_ne!(json(&chip), expected);
+    assert_eq!(chip.devices[1].as_ref().unwrap().u.len(), 4);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn text_number_options() {
+    let dir = unique_temp_dir("p06_text_numbers");
+    let expected = json(&expected_chip());
+    // 空白分列：D 指数、空值记号
+    let whitespace = "Site V J L E\n\
+         Site1 0.0 -5.0D-01 N/A -3.0\n\
+         Site1 1.0 1.0D-01 11.0 6.0\n\
+         Site1 2.0 1.0D-01 12.0 7.0\n\
+         \n\
+         Site2 0.0 -5.0D-01 N/A -3.0\n\
+         Site2 1.0 2.0D-01 21.0 6.0\n\
+         Site2 2.0 2.0D-01 22.0 7.0\n";
+    let mut config = text_config("whitespace", "txt");
+    config["reader"]["numbers"] = serde_json::json!({ "d_exponent": true, "null_markers": ["N/A"] });
+    let (chip, warning) = parse_text(&config, &dir.join("whitespace"), "c1", "txt", whitespace.as_bytes()).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(json(&chip), expected);
+    // 不开这些选项：D 指数与 N/A 都是文本，按 0 读
+    let (chip, _) = parse_text(&text_config("whitespace", "txt"), &dir.join("plain"), "c1", "txt", whitespace.as_bytes()).unwrap();
+    assert_ne!(json(&chip), expected);
+    assert_eq!(chip.devices[0].as_ref().unwrap().j, vec![0.0; 3]);
+    // 分号分列，小数点是逗号
+    let comma = "Site;V;J;L;E\n\
+         Site1;0,0;-0,5;0,0;-3,0\n\
+         Site1;1,0;0,1;11,0;6,0\n\
+         Site1;2,0;0,1;12,0;7,0\n\
+         \n\
+         Site2;0,0;-0,5;0,0;-3,0\n\
+         Site2;1,0;0,2;21,0;6,0\n\
+         Site2;2,0;0,2;22,0;7,0\n";
+    let mut config = text_config(";", "csv");
+    config["reader"]["numbers"] = serde_json::json!({ "decimal_comma": true });
+    let (chip, warning) = parse_text(&config, &dir.join("comma"), "c1", "csv", comma.as_bytes()).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(json(&chip), expected);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn text_sections_split_into_grids() {
+    let dir = unique_temp_dir("p06_text_sections");
+    let expected = json(&expected_chip());
+    // 空行分节：每节自带表头（有名称列），一节一个器件
+    let section = |d: usize| sheet_text(&std::iter::once(titles()).chain((0..3).map(|i| record(d, i))).collect::<Vec<_>>(), "\t");
+    let text = format!("{}{}{}", section(1), "\n\n", section(2));
+    let mut config = text_config("\t", "tsv");
+    config["reader"]["sections"] = serde_json::json!({ "split": "blank_line" });
+    config["performance"]["grid"] = serde_json::json!({ "select": "all" });
+    config["performance"]["layout"] = serde_json::json!({ "type": "per_grid" });
+    let (chip, warning) = parse_text(&config, &dir.join("blank_lines"), "c1", "tsv", text.as_bytes()).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(json(&chip), expected);
+
+    // 按标题分节：标题行是网格名，器件名取自它；第一个标题之前的内容忽略
+    let text = format!("文件头\nSite1\n{}Site2\n{}", sheet_text(&plain_sheet(1), "\t"), sheet_text(&plain_sheet(2), "\t"));
+    let mut config = per_grid_config();
+    config["files"]["include"] = serde_json::json!(["*.tsv"]);
+    config["reader"] = serde_json::json!({ "kind": "text", "delimiter": "\t", "sections": { "split": "heading", "prefix": "Site" } });
+    let (chip, warning) = parse_text(&config, &dir.join("heading"), "c1", "tsv", text.as_bytes()).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(json(&chip), expected);
+
+    // 光谱文件分节：一节一个器件的光谱
+    let mut config = text_config(",", "csv");
+    config["spectra"] = serde_json::json!({
+        "container": { "kind": "external_file", "reader": { "kind": "text", "delimiter": ",", "sections": { "split": "blank_line" } } },
+        "locate": { "strategy": "name_pattern", "stem_glob": "*spc" },
+        "axis": "rows_voltage",
+        "device_split": { "type": "per_grid" },
+        "coordinate": { "axis_row": 0, "skip_fields": 2, "data_start_row": 1 }
+    });
+    let spectra = format!("{}\n{}", voltage_csv_of(0), voltage_csv_of(1));
+    let sub = dir.join("spectra_sections");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("c1_spc.csv"), &spectra).unwrap();
+    let (chip, warning) = parse_text(&config, &sub, "c1", "csv", sheet_text(&stacked(), ",").as_bytes()).unwrap();
+    assert_eq!(warning, None);
+    assert_spectra(&chip);
+
+    // 现有新格式的真实文件形态：整份是一张表，器件分组之间和文件末尾有空行
+    let table = voltage_csv();
+    let mut lines: Vec<&str> = table.lines().collect();
+    lines.splice(4..4, ["", ""]);
+    lines.extend(["", ""]);
+    let mut config = spectra_config(
+        "rows_voltage",
+        serde_json::json!({ "type": "per_row_group", "group_size": "voltage_points" }),
+        serde_json::json!({ "axis_row": 0, "skip_fields": 2, "data_start_row": 1 }),
+    );
+    config["files"]["include"] = serde_json::json!(["*.csv"]);
+    config["reader"] = serde_json::json!({ "kind": "text", "delimiter": "," });
+    let sub = dir.join("blank_lines_inside");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("c1_spc.csv"), lines.join("\n") + "\n").unwrap();
+    let (chip, warning) = parse_text(&config, &sub, "c1", "csv", sheet_text(&stacked(), ",").as_bytes()).unwrap();
+    assert_eq!(warning, None);
+    assert_spectra(&chip);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn spectra_file_encodings() {
+    let dir = unique_temp_dir("p06_spectra_encoding");
+    // 光谱文件的表头带中文，文件存成 GBK。表头的前两个字段本来就被跳过， decode 得对不对决定成败
+    let text = voltage_csv().replacen("Site,V,400", "器件,电压,400", 1);
+    let gbk = encoding_rs::GBK.encode(&text).0.into_owned();
+    let mut config = spectra_config(
+        "rows_voltage",
+        serde_json::json!({ "type": "per_row_group", "group_size": "voltage_points" }),
+        serde_json::json!({ "axis_row": 0, "skip_fields": 2, "data_start_row": 1 }),
+    );
+    config["spectra"]["check"] = serde_json::json!({ "warnings": { "unreadable": "光谱文件无法解码" } });
+    let path = write_sheet(&dir, "c1", &stacked());
+    std::fs::write(dir.join("c1_spc.csv"), &gbk).unwrap();
+    // （光谱文件的编码配置, 结果）：默认的 utf8 解不出 GBK；写 gbk 或 auto 都可以
+    let cases: [(Option<&str>, Option<&str>); 3] = [(None, Some("c1 光谱文件无法解码")), (Some("gbk"), None), (Some("auto"), None)];
+    for (encoding, warning) in cases {
+        if let Some(encoding) = encoding {
+            config["spectra"]["container"]["reader"]["encoding"] = serde_json::json!(encoding);
+        }
+        let (chip, found) = parse_with(&config, &path).unwrap();
+        assert_eq!(found.as_deref(), warning, "{encoding:?}");
+        if warning.is_none() {
+            assert_spectra(&chip);
+        } else {
+            assert!(chip.devices[0].as_ref().unwrap().wavelength.is_empty());
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn directory_skips_ancillary_files() {
+    let dir = unique_temp_dir("p06_dir");
+    // 光谱文件按芯片各自定位（{stem}_spc），多个芯片同在一个目录时才不会串
+    let mut config = spectra_config(
+        "rows_voltage",
+        serde_json::json!({ "type": "per_row_group", "group_size": "voltage_points" }),
+        serde_json::json!({ "axis_row": 0, "skip_fields": 2, "data_start_row": 1 }),
+    );
+    config["spectra"]["locate"]["stem_glob"] = serde_json::json!("{stem}_spc");
+    config["files"]["include"] = serde_json::json!(["*.csv"]);
+    config["reader"] = serde_json::json!({ "kind": "text", "delimiter": "," });
+    let data = sheet_text(&stacked(), ",");
+    // 两个数据文件和它们各自的光谱文件。光谱文件单独看也像一份性能数据
+    for name in ["a", "b"] {
+        std::fs::write(dir.join(format!("{name}.csv")), &data).unwrap();
+        std::fs::write(dir.join(format!("{name}_spc.csv")), voltage_csv()).unwrap();
+    }
+    // 第三个数据文件：光谱文件名对得上、内容对不上
+    std::fs::write(dir.join("c.csv"), &data).unwrap();
+    std::fs::write(dir.join("c_spc.csv"), "nothing like spectra\n1,2,3\n").unwrap();
+    // 扩展名不在 include 里的文件不是候选
+    std::fs::write(dir.join("notes.txt"), "ignore me").unwrap();
+    // 坏的数据文件要报出来
+    std::fs::write(dir.join("broken.csv"), "nothing here\n").unwrap();
+
+    // 被当作光谱读过的文件是附属文件：不产生芯片，也不报错。用 exclude 把它们挡在候选之外，结果相同
+    let mut with_exclude = config.clone();
+    with_exclude["files"]["exclude"] = serde_json::json!(["*_spc.csv"]);
+    let plain = FormatConfig::parse(&config.to_string()).unwrap();
+    let excluded = FormatConfig::parse(&with_exclude.to_string()).unwrap();
+    for variant in [&plain, &excluded] {
+        let outcome = parse_dir_with(&dir, std::slice::from_ref(variant)).unwrap();
+        let mut names: Vec<&str> = outcome.chips.iter().map(|chip| chip.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(outcome.warnings, ["c 光谱文件不匹配"]);
+        assert_eq!(outcome.errors, ["broken 表格的格式不受支持"]);
+    }
+    // 一个都解析不出来
+    let empty = dir.join("only_bad");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(empty.join("x.csv"), "nothing\n").unwrap();
+    let error = parse_dir_with(&empty, std::slice::from_ref(&plain)).unwrap_err().to_string();
+    assert_eq!(error, "该目录下没有找到符合支持格式的数据表格");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn builtin_text_format() {
+    let dir = unique_temp_dir("p06_builtin_text");
+    // 内置参考文本格式：两行文件头、# 注释、制表符分列、列序任意、器件名在块首格（Device-N）
+    let titles: Vec<Option<Val>> = [T("Device"), T("EQE(%)"), T("Luminance"), T("Voltage(V)"), T("J(mA)")].into_iter().map(Some).collect();
+    let block = |d: usize| sheet_text(&std::iter::once(titles.clone()).chain((0..3).map(|i| record_shuffled(d, i))).collect::<Vec<_>>(), "\t");
+    let mut text = String::from("设备：示例导出\n日期：2026-12-09\n# 注释行会被忽略\n");
+    text.push_str(&block(1));
+    text.push('\n');
+    text.push_str(&block(2));
+    let text = text.replace("Site1", "Device-1").replace("Site2", "Device-2");
+    std::fs::write(dir.join("c1.tsv"), &text).unwrap();
+    // c2 没有光谱文件
+    std::fs::write(dir.join("c2.tsv"), &text).unwrap();
+    // 光谱：每行一个波长点，其后是各器件各电压点的强度
+    std::fs::write(dir.join("c1_spc.csv"), wavelength_csv(2)).unwrap();
+
+    let (chip, warning) = parse_file(&dir.join("c1.tsv")).unwrap();
+    assert_eq!(warning, None);
+    let expected = expected_chip();
+    assert_eq!(chip.name, "c1");
+    assert_eq!(chip.devices.len(), 2);
+    for (slot, name) in ["D1@c1", "D2@c1"].iter().enumerate() {
+        let (device, base) = (chip.devices[slot].as_ref().unwrap(), expected.devices[slot].as_ref().unwrap());
+        assert_eq!(device.name, *name);
+        assert_eq!((&device.u, &device.j, &device.luminance, &device.eqe), (&base.u, &base.j, &base.luminance, &base.eqe));
+        assert_eq!(device.wavelength.to_vec(), WAVELENGTH);
+        assert_eq!(device.spectra, spectra_of(slot));
+    }
+    // 光谱文件缺失：性能数据照常返回
+    let (chip, warning) = parse_file(&dir.join("c2.tsv")).unwrap();
+    assert_eq!(warning.as_deref(), Some("c2 光谱文件缺失"));
+    assert_eq!(chip.devices.len(), 2);
+    assert!(chip.devices.iter().flatten().all(|device| device.wavelength.is_empty()));
+    // 目录：光谱 csv 不是候选，两个芯片、一条提示
+    let outcome = parse_dir(&dir).unwrap();
+    assert_eq!(outcome.chips.len(), 2);
+    assert_eq!(outcome.warnings, ["c2 光谱文件缺失"]);
+    assert!(outcome.errors.is_empty());
+    // 打开对话框的文件类型跟着内置配置走
+    assert_eq!(ledata_core::supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "tsv"]);
     std::fs::remove_dir_all(&dir).ok();
 }
