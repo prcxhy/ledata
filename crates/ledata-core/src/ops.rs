@@ -1,0 +1,152 @@
+//! 原子操作：网格之上的纯函数，每一步只做一件事。
+
+use calamine::Data;
+
+use crate::grid::{Cell, Grid};
+
+/// 通配符匹配：`*` 任意长度、`?` 单个字符
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let (pattern, text): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut p, mut t) = (0, 0);
+    // 最近一个 `*` 的位置，以及它匹配到 text 的哪里，用于回溯
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp + 1;
+            t = st + 1;
+            star = Some((sp, t));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+/// 行块切分：首格为空的行是分隔行，其余连续行构成一个块。返回 [起, 止) 行区间。
+/// `trim` 为真时，只含空白的文本格也算分隔行。
+pub fn row_bands(grid: &Grid, start: usize, trim: bool) -> Vec<(usize, usize)> {
+    let is_separator = |row: usize| match grid.cell(row, 0) {
+        Cell::Empty => true,
+        Cell::Text(s) => trim && s.trim().is_empty(),
+        Cell::Sheet(Data::Empty) => true,
+        Cell::Sheet(Data::String(s)) => trim && s.trim().is_empty(),
+        _ => false,
+    };
+    let mut bands = Vec::new();
+    let mut open: Option<usize> = None;
+    for row in start..grid.height() {
+        if is_separator(row) {
+            if let Some(from) = open.take() {
+                bands.push((from, row));
+            }
+        } else if open.is_none() {
+            open = Some(row);
+        }
+    }
+    if let Some(from) = open {
+        bands.push((from, grid.height()));
+    }
+    bands
+}
+
+/// 去掉器件名开头的字面前缀，或指定个数的字符。文本不够长时返回 None。
+pub fn strip_name<'a>(text: &'a str, prefix: Option<&str>, chars: Option<usize>) -> Option<&'a str> {
+    match (prefix, chars) {
+        (Some(prefix), _) => text.strip_prefix(prefix),
+        (None, Some(n)) => {
+            let mut rest = text.char_indices();
+            for _ in 0..n {
+                rest.next()?;
+            }
+            Some(rest.next().map_or("", |(i, _)| &text[i..]))
+        }
+        (None, None) => Some(text),
+    }
+}
+
+/// 取文本第 `index` 个字符作为数字编号
+pub fn digit_at(text: &str, index: usize) -> Option<usize> {
+    text.chars().nth(index)?.to_digit(10).map(|d| d as usize)
+}
+
+/// 按名称模板生成器件名：`{text}` 是处理后的剩余文本，`{chip}` 是芯片名
+pub fn render_name(template: &str, text: &str, chip: &str) -> String {
+    template.replace("{text}", text).replace("{chip}", chip)
+}
+
+/// 窗口 [起, 止)：数据不足时取到末尾
+pub fn window<T>(values: &[T], start: usize, end: usize) -> &[T] {
+    let start = start.min(values.len());
+    let end = end.max(start).min(values.len());
+    &values[start..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard() {
+        assert!(wildcard_match("*.xlsx", "a,b,c.xlsx"));
+        assert!(wildcard_match("*VASpectrum,c1", "20260703 100731,VASpectrum,c1"));
+        assert!(!wildcard_match("*VASpectrum,c1", "20260703 100731,VASpectrum,c12"));
+        // 与旧实现一致：区分大小写
+        assert!(!wildcard_match("*.xlsx", "A.XLSX"));
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(!wildcard_match("a?c", "ac"));
+        assert!(wildcard_match("a*b*c", "aXXbYYbZZc"));
+        assert!(!wildcard_match("a*b*c", "aXXbYYbZZ"));
+        assert!(wildcard_match("", ""));
+    }
+
+    #[test]
+    fn bands_split_on_blank_first_cell() {
+        let row = |first: Option<&str>| {
+            let mut cells = vec![Cell::Empty, Cell::Num(1.0)];
+            cells[0] = first.map_or(Cell::Empty, |s| Cell::Text(s.to_string()));
+            cells
+        };
+        let grid = Grid {
+            name: None,
+            rows: vec![row(Some("Site")), row(Some("Site1")), row(Some("Site1")), row(None), row(Some("Site2")), row(Some("Site2")), row(None)],
+        };
+        assert_eq!(row_bands(&grid, 1, false), vec![(1, 3), (4, 6)]);
+        // 表头之上（start = 0）时表头自成一个块
+        assert_eq!(row_bands(&grid, 0, false), vec![(0, 3), (4, 6)]);
+        // 不修剪空白时，只含空格的文本格不算分隔行
+        let spaced = Grid { name: None, rows: vec![row(Some("Site")), row(Some(" ")), row(Some("Site1"))] };
+        assert_eq!(row_bands(&spaced, 1, false), vec![(1, 3)]);
+        assert_eq!(row_bands(&spaced, 1, true), vec![(2, 3)]);
+    }
+
+    #[test]
+    fn strip_and_digit() {
+        assert_eq!(strip_name("Site12", None, Some(4)), Some("12"));
+        assert_eq!(strip_name("Site", None, Some(4)), Some(""));
+        assert_eq!(strip_name("Ab", None, Some(4)), None);
+        assert_eq!(strip_name("Site1", Some("Site"), None), Some("1"));
+        assert_eq!(strip_name("Unit1", Some("Site"), None), None);
+        assert_eq!(strip_name("Unit1", None, None), Some("Unit1"));
+        assert_eq!(digit_at("12", 0), Some(1));
+        assert_eq!(digit_at("A1", 0), None);
+        assert_eq!(digit_at("1", 3), None);
+        assert_eq!(render_name("S{text}@{chip}", "7", "c1"), "S7@c1");
+    }
+
+    #[test]
+    fn window_is_lenient() {
+        let values: Vec<usize> = (0..800).collect();
+        assert_eq!(window(&values, 115, 770).len(), 655);
+        assert_eq!(window(&values, 115, 770)[0], 115);
+        // 与旧实现的 skip(115).take(655) 一致：不足时取到末尾，没有就不取
+        let short: Vec<usize> = (0..300).collect();
+        assert_eq!(window(&short, 115, 770).len(), 185);
+        assert_eq!(window(&short[..50], 115, 770).len(), 0);
+    }
+}

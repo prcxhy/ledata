@@ -1,0 +1,828 @@
+//! 格式配置（FormatConfig）：描述一种表格格式怎么读。
+//! 这里只有数据模型、组合合法性校验与变体解析，不含解析逻辑。
+//! 报错文案面向编写配置的 AI：给出字段路径与原因。
+
+use serde::{Deserialize, Deserializer};
+
+use crate::grid::Grid;
+use crate::ops;
+
+pub type ConfigError = String;
+
+/// 接受单个值或列表：`"grid_width": 88` 与 `[320, 88]` 等价
+fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<usize>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(usize),
+        Many(Vec<usize>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(v) => vec![v],
+        OneOrMany::Many(v) => v,
+    })
+}
+
+/// 波长窗口 `[起, 止)`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl<'de> Deserialize<'de> for Window {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (start, end) = <(usize, usize)>::deserialize(deserializer)?;
+        Ok(Window { start, end })
+    }
+}
+
+// ---------- 取值枚举 ----------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    #[default]
+    Visible,
+    Infrared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileReader {
+    Spreadsheet,
+    Text {
+        delimiter: String,
+        #[serde(default)]
+        encoding: Encoding,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    Gbk,
+    Utf16,
+    Auto,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum ChipName {
+    #[default]
+    FileStem,
+    FilenameParts { separator: String, index: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "select", rename_all = "snake_case")]
+pub enum GridSelect {
+    ByIndex { index: usize },
+}
+
+impl Default for GridSelect {
+    fn default() -> Self {
+        Self::ByIndex { index: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutKind {
+    RowBands,
+    ColumnBands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeparatorKind {
+    BlankLine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Separator {
+    #[serde(rename = "type")]
+    pub kind: SeparatorKind,
+    /// 为真时，只含空白的文本格也算分隔行
+    #[serde(default)]
+    pub trim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    #[serde(rename = "type")]
+    pub kind: LayoutKind,
+    pub band_width: Option<usize>,
+    pub separator: Option<Separator>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordAxis {
+    #[default]
+    AlongRows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    /// 表头之前的说明行数
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "one")]
+    pub size: usize,
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Self { offset: 0, size: 1 }
+    }
+}
+
+fn one() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Locator {
+    #[default]
+    ByIndex,
+}
+
+/// 四个字段的列号。`by_index` 定位时，行块布局用网格内的绝对列号，列块布局用块内偏移。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fields {
+    #[serde(default)]
+    pub locator: Locator,
+    pub u: usize,
+    pub j: usize,
+    pub luminance: usize,
+    pub eqe: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transform {
+    ClampNonneg,
+    EqeGatedByLuminance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSource {
+    /// 块首行第 0 格
+    BlockFirstCell,
+    /// 按器件顺序对应的光谱网格名
+    PairedGridName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceName {
+    pub source: NameSource,
+    pub strip_prefix: Option<String>,
+    pub strip_chars: Option<usize>,
+    pub template: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum SiteNumber {
+    /// 去前缀后剩余文本的第 index 个字符
+    RestChar { index: usize },
+    Order,
+    #[serde(rename = "none")]
+    #[default]
+    Unspecified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PerformanceSpec {
+    #[serde(default)]
+    pub grid: GridSelect,
+    pub layout: Layout,
+    #[serde(default)]
+    pub record_axis: RecordAxis,
+    #[serde(default)]
+    pub header: Header,
+    pub fields: Fields,
+    #[serde(default)]
+    pub transforms: Vec<Transform>,
+    pub device_name: DeviceName,
+    #[serde(default)]
+    pub site_number: SiteNumber,
+}
+
+// ---------- 光谱 ----------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Container {
+    #[default]
+    None,
+    /// 同文件的其他网格，从 `from_index` 起
+    SameFileGrids { from_index: usize },
+    ExternalFile { reader: FileReader },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    NamePattern,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    SameDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Locate {
+    pub strategy: Strategy,
+    /// 文件名主干的通配模式；`{chip}`、`{stem}` 会被替换
+    pub stem_glob: Option<String>,
+    /// 为空表示不限扩展名
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub scope: Scope,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Axis {
+    /// 行 = 电压点、列 = 波长
+    #[default]
+    RowsVoltage,
+    /// 行 = 波长、列 = 电压点
+    RowsWavelength,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceSplitKind {
+    #[default]
+    PerGrid,
+    PerRowGroup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSize {
+    Fixed(usize),
+    /// 每组行数 = 器件的电压点数
+    VoltagePoints,
+}
+
+impl<'de> Deserialize<'de> for GroupSize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        number_or_name(deserializer, &[("voltage_points", GroupSize::VoltagePoints)], GroupSize::Fixed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSplit {
+    #[serde(rename = "type")]
+    pub kind: DeviceSplitKind,
+    pub group_size: Option<GroupSize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignBy {
+    #[default]
+    Order,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Align {
+    #[serde(default)]
+    pub device: AlignBy,
+    #[serde(default)]
+    pub voltage: AlignBy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Coordinate {
+    pub axis_row: Option<usize>,
+    pub axis_column: Option<usize>,
+    /// 波长轴之后、第一个电压点之前要跳过的字段数
+    #[serde(default)]
+    pub skip_fields: usize,
+    #[serde(default)]
+    pub data_start_row: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowsEqual {
+    DevicesTimesPoints,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarnTexts {
+    pub missing: Option<String>,
+    pub mismatch: Option<String>,
+    pub unreadable: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    pub rows_equal: RowsEqual,
+    #[serde(default)]
+    pub warnings: WarnTexts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpectraSpec {
+    #[serde(default)]
+    pub container: Container,
+    pub locate: Option<Locate>,
+    #[serde(default)]
+    pub axis: Axis,
+    #[serde(default)]
+    pub device_split: DeviceSplit,
+    /// 只接受按顺序对齐；写出来是为了让配置显式
+    pub align: Option<Align>,
+    #[serde(default)]
+    pub coordinate: Coordinate,
+    pub window: Option<Window>,
+    pub check: Option<Check>,
+}
+
+impl SpectraSpec {
+    /// 找不到光谱文件时的告警文案
+    pub fn missing_text(&self) -> &str {
+        self.text_of(|w| w.missing.as_deref()).unwrap_or("光谱文件缺失")
+    }
+
+    /// 光谱文件存在但对不上时的告警文案
+    pub fn mismatch_text(&self) -> &str {
+        self.text_of(|w| w.mismatch.as_deref()).unwrap_or("光谱文件不匹配")
+    }
+
+    /// 光谱文件读不出来时的告警文案；没单独配置时与"缺失"同文案
+    pub fn unreadable_text(&self) -> &str {
+        self.text_of(|w| w.unreadable.as_deref().or(w.missing.as_deref())).unwrap_or("光谱文件缺失")
+    }
+
+    fn text_of<'a>(&'a self, pick: impl FnOnce(&'a WarnTexts) -> Option<&'a str>) -> Option<&'a str> {
+        self.check.as_ref().and_then(|c| pick(&c.warnings))
+    }
+}
+
+// ---------- 器件槽位与空器件 ----------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Count {
+    Number(usize),
+    #[default]
+    DeriveBlocks,
+    PairedGrids,
+}
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        number_or_name(
+            deserializer,
+            &[("derive_blocks", Count::DeriveBlocks), ("paired_grids", Count::PairedGrids)],
+            Count::Number,
+        )
+    }
+}
+
+/// 反序列化为"数字，或若干名字之一"
+fn number_or_name<'de, D, T>(deserializer: D, names: &[(&'static str, T)], number: fn(usize) -> T) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Clone,
+{
+    struct NumberOrName<'a, T> {
+        names: &'a [(&'static str, T)],
+        number: fn(usize) -> T,
+    }
+
+    impl<'de, T: Clone> serde::de::Visitor<'de> for NumberOrName<'_, T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            let names: Vec<&str> = self.names.iter().map(|(name, _)| *name).collect();
+            write!(formatter, "数字，或以下名字之一：{}", names.join(" / "))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<T, E> {
+            usize::try_from(value).map(self.number).map_err(|_| E::custom("数值超出范围"))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<T, E> {
+            match self.names.iter().find(|(name, _)| *name == value) {
+                Some((_, item)) => Ok(item.clone()),
+                None => Err(E::custom(format!("不认识的名字 {value:?}，可选：{}", self.names.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(" / ")))),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(NumberOrName { names, number })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mapping {
+    /// 槽位 = site 编号 − 1
+    #[serde(rename = "site_minus_1")]
+    SiteMinus1,
+    #[default]
+    Order,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tags {
+    #[default]
+    Letters,
+    Numbers,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSlots {
+    pub count: Count,
+    pub mapping: Mapping,
+    pub tags: Tags,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyFilter {
+    /// 没有"U > 0 且亮度 > 0"的点的器件不占槽位
+    FilterNoValidPoint,
+    /// 块不存在即无器件，存在的块一律保留
+    #[default]
+    AbsentByLayout,
+}
+
+// ---------- 预筛与变体 ----------
+
+/// 格式识别用的廉价特征，只用于加速和消歧；真正的判定是解析成败
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Match {
+    pub min_rows: Option<usize>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub grid_width: Vec<usize>,
+}
+
+impl Match {
+    pub fn check(&self, grid: &Grid) -> Result<(), ConfigError> {
+        if let Some(min) = self.min_rows {
+            if grid.height() < min {
+                return Err(format!("match.min_rows：表格只有 {} 行，少于要求的 {min} 行", grid.height()));
+            }
+        }
+        if !self.grid_width.is_empty() && !self.grid_width.contains(&grid.width()) {
+            return Err(format!("match.grid_width：表格宽度为 {} 列，不在要求的范围内", grid.width()));
+        }
+        Ok(())
+    }
+
+    /// 变体的触发条件；没写任何条件时恒成立
+    pub fn holds(&self, grid: &Grid) -> bool {
+        self.check(grid).is_ok()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    pub include: Vec<String>,
+}
+
+impl Files {
+    pub fn matches(&self, file_name: &str) -> bool {
+        self.include.iter().any(|pattern| ops::wildcard_match(pattern, file_name))
+    }
+}
+
+/// 变体能覆盖的字段，都是可选的补丁
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutPatch {
+    pub band_width: Option<usize>,
+    pub separator: Option<Separator>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldPatch {
+    #[serde(default)]
+    pub locator: Option<Locator>,
+    pub u: usize,
+    pub j: usize,
+    pub luminance: usize,
+    pub eqe: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformancePatch {
+    pub layout: Option<LayoutPatch>,
+    pub fields: Option<FieldPatch>,
+    pub device_name: Option<DeviceName>,
+    pub site_number: Option<SiteNumber>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatePatch {
+    pub axis_row: Option<usize>,
+    pub axis_column: Option<usize>,
+    pub skip_fields: Option<usize>,
+    pub data_start_row: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpectraPatch {
+    pub coordinate: Option<CoordinatePatch>,
+    pub window: Option<Window>,
+}
+
+/// 顶层变体：命中 `when` 即覆盖下面给出的字段，只允许改这些键
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Variant {
+    #[serde(rename = "when")]
+    pub when_: Match,
+    pub device_kind: Option<DeviceKind>,
+    pub performance: Option<PerformancePatch>,
+    pub spectra: Option<SpectraPatch>,
+}
+
+// ---------- 配置本体 ----------
+
+/// 一份格式配置，对应一种表格格式
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormatConfig {
+    pub name: String,
+    /// 多份配置都适用时的尝试顺序，数值大的在前
+    #[serde(default)]
+    pub priority: i32,
+    pub files: Files,
+    pub reader: FileReader,
+    #[serde(default, rename = "match")]
+    pub matcher: Match,
+    #[serde(default)]
+    pub chip_name: ChipName,
+    #[serde(default)]
+    pub device_kind: DeviceKind,
+    pub performance: PerformanceSpec,
+    #[serde(default)]
+    pub spectra: SpectraSpec,
+    #[serde(default)]
+    pub device_slots: DeviceSlots,
+    #[serde(default)]
+    pub empty_filter: EmptyFilter,
+    #[serde(default)]
+    pub variants: Vec<Variant>,
+}
+
+impl FormatConfig {
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let config: FormatConfig = serde_json::from_str(text).map_err(|e| format!("配置 JSON 无法解析：{e}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 按表格特征命中第一条变体并覆盖对应字段，随后校验组合合法性
+    pub fn resolve(&self, grid: &Grid) -> Result<FormatConfig, ConfigError> {
+        let mut config = self.clone();
+        if let Some(variant) = self.variants.iter().find(|v| v.when_.holds(grid)) {
+            if let Some(kind) = variant.device_kind {
+                config.device_kind = kind;
+            }
+            if let Some(patch) = &variant.performance {
+                if let Some(layout) = &patch.layout {
+                    if let Some(band_width) = layout.band_width {
+                        config.performance.layout.band_width = Some(band_width);
+                    }
+                    if let Some(separator) = &layout.separator {
+                        config.performance.layout.separator = Some(separator.clone());
+                    }
+                }
+                if let Some(fields) = &patch.fields {
+                    config.performance.fields = Fields {
+                        locator: fields.locator.unwrap_or(config.performance.fields.locator),
+                        u: fields.u,
+                        j: fields.j,
+                        luminance: fields.luminance,
+                        eqe: fields.eqe,
+                    };
+                }
+                if let Some(device_name) = &patch.device_name {
+                    config.performance.device_name = device_name.clone();
+                }
+                if let Some(site_number) = patch.site_number {
+                    config.performance.site_number = site_number;
+                }
+            }
+            if let Some(patch) = &variant.spectra {
+                if let Some(coordinate) = patch.coordinate {
+                    let target = &mut config.spectra.coordinate;
+                    target.axis_row = coordinate.axis_row.or(target.axis_row);
+                    target.axis_column = coordinate.axis_column.or(target.axis_column);
+                    target.skip_fields = coordinate.skip_fields.unwrap_or(target.skip_fields);
+                    target.data_start_row = coordinate.data_start_row.unwrap_or(target.data_start_row);
+                }
+                if let Some(window) = patch.window {
+                    config.spectra.window = Some(window);
+                }
+            }
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 维度之间的组合合法性
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let perf = &self.performance;
+        match perf.layout.kind {
+            LayoutKind::ColumnBands => {
+                if perf.layout.band_width.unwrap_or(0) == 0 {
+                    return Err("performance.layout.band_width：column_bands 布局必须指定大于 0 的列块宽度".into());
+                }
+            }
+            LayoutKind::RowBands => {
+                if perf.layout.separator.is_none() {
+                    return Err("performance.layout.separator：row_bands 布局必须指定块分隔方式".into());
+                }
+            }
+        }
+        let name = &perf.device_name;
+        if name.strip_prefix.is_some() && name.strip_chars.is_some() {
+            return Err("performance.device_name：strip_prefix 与 strip_chars 只能指定其中一个".into());
+        }
+
+        let paired = self.device_slots.count == Count::PairedGrids;
+        let same_file = matches!(self.spectra.container, Container::SameFileGrids { .. });
+        if paired && !same_file {
+            return Err("device_slots.count：paired_grids 需要 spectra.container 为 same_file_grids（器件清单来自光谱网格）".into());
+        }
+        if name.source == NameSource::PairedGridName && !paired {
+            return Err("performance.device_name.source：paired_grid_name 需要 device_slots.count 为 paired_grids".into());
+        }
+        if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
+            return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char）".into());
+        }
+
+        let spectra = &self.spectra;
+        match &spectra.container {
+            Container::None => {}
+            Container::SameFileGrids { .. } => {
+                if spectra.axis != Axis::RowsWavelength {
+                    return Err("spectra.axis：same_file_grids 容器当前只支持 rows_wavelength".into());
+                }
+                if spectra.device_split.kind != DeviceSplitKind::PerGrid {
+                    return Err("spectra.device_split：same_file_grids 容器当前只支持 per_grid".into());
+                }
+                if spectra.coordinate.axis_column.is_none() {
+                    return Err("spectra.coordinate.axis_column：rows_wavelength 轴向必须指定波长所在列".into());
+                }
+            }
+            Container::ExternalFile { reader } => {
+                let FileReader::Text { delimiter, encoding } = reader else {
+                    return Err("spectra.container.reader：external_file 容器当前只支持文本文件（kind = text）".into());
+                };
+                if *delimiter != "," {
+                    return Err("spectra.container.reader.delimiter：当前版本只支持 \",\"".into());
+                }
+                if *encoding != Encoding::Utf8 {
+                    return Err("spectra.container.reader.encoding：当前版本只支持 utf8".into());
+                }
+                let Some(locate) = &spectra.locate else {
+                    return Err("spectra.locate：external_file 容器必须指定光谱文件的定位方式".into());
+                };
+                if locate.stem_glob.is_none() {
+                    return Err("spectra.locate.stem_glob：name_pattern 定位必须给出文件名主干的通配模式".into());
+                }
+                if spectra.axis != Axis::RowsVoltage {
+                    return Err("spectra.axis：external_file 容器当前只支持 rows_voltage".into());
+                }
+                if spectra.device_split.kind != DeviceSplitKind::PerRowGroup || spectra.device_split.group_size.is_none() {
+                    return Err("spectra.device_split：external_file 容器当前只支持带 group_size 的 per_row_group".into());
+                }
+                if (spectra.coordinate.axis_row, spectra.coordinate.data_start_row) != (Some(0), 1) {
+                    return Err("spectra.coordinate：当前版本只支持 axis_row = 0、data_start_row = 1（波长在首行，数据紧随其后）".into());
+                }
+            }
+        }
+        if let Some(window) = spectra.window {
+            if window.end < window.start {
+                return Err("spectra.window：窗口终点不能小于起点".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::Cell;
+
+    fn parse(text: &str) -> Result<FormatConfig, ConfigError> {
+        FormatConfig::parse(&format!(
+            "{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, {} }}",
+            text
+        ))
+    }
+
+    fn grid(width: usize) -> Grid {
+        Grid { name: None, rows: vec![vec![Cell::Empty; width]; 3] }
+    }
+
+    #[test]
+    fn unknown_field_is_rejected_by_name() {
+        let err = parse("\"perf\": {}").unwrap_err();
+        assert!(err.contains("unknown field `perf`"), "{err}");
+        assert!(err.contains("expected"), "{err}");
+    }
+
+    const FIELDS: &str = "\"fields\": { \"u\": 0, \"j\": 1, \"luminance\": 2, \"eqe\": 3 }";
+    const NAME: &str = "\"device_name\": { \"source\": \"block_first_cell\", \"template\": \"{text}\" }";
+    const ROW_BANDS: &str = "\"layout\": { \"type\": \"row_bands\" }";
+    const ROW_BANDS_OK: &str = "\"layout\": { \"type\": \"row_bands\", \"separator\": { \"type\": \"blank_line\" } }";
+
+    fn performance(parts: &[&str]) -> String {
+        format!("\"performance\": {{ {} }}", parts.join(", "))
+    }
+
+    #[test]
+    fn minimal_config_is_valid() {
+        let text = performance(&[ROW_BANDS_OK, FIELDS, NAME]);
+        assert!(parse(&text).is_ok(), "{text}");
+        // 不写表头时默认 1 行表头
+        let config = parse(&text).unwrap();
+        assert_eq!((config.performance.header.offset, config.performance.header.size), (0, 1));
+    }
+
+    #[test]
+    fn layout_requirements() {
+        // 列块布局缺列块宽度
+        let err = parse("\"performance\": { \"layout\": { \"type\": \"column_bands\" }, \"fields\": { \"u\": 0, \"j\": 1, \"luminance\": 2, \"eqe\": 3 }, \"device_name\": { \"source\": \"block_first_cell\", \"template\": \"{text}\" } }").unwrap_err();
+        assert!(err.starts_with("performance.layout.band_width"), "{err}");
+        // 行块布局缺分隔方式
+        let err = parse(&performance(&[ROW_BANDS, FIELDS, NAME])).unwrap_err();
+        assert!(err.starts_with("performance.layout.separator"), "{err}");
+    }
+
+    #[test]
+    fn strip_options_are_exclusive() {
+        let name = "\"device_name\": { \"source\": \"block_first_cell\", \"strip_prefix\": \"D\", \"strip_chars\": 1, \"template\": \"{text}\" }";
+        let err = parse(&performance(&[ROW_BANDS_OK, FIELDS, name])).unwrap_err();
+        assert!(err.starts_with("performance.device_name"), "{err}");
+    }
+
+    #[test]
+    fn site_mapping_needs_site_numbers() {
+        let slots = "\"device_slots\": { \"count\": 4, \"mapping\": \"site_minus_1\", \"tags\": \"letters\" }";
+        let err = parse(&format!("{}, {slots}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
+        assert!(err.starts_with("device_slots.mapping"), "{err}");
+    }
+
+    #[test]
+    fn external_spectra_requirements() {
+        let external = "\"spectra\": { \"container\": { \"kind\": \"external_file\", \"reader\": { \"kind\": \"text\", \"delimiter\": \",\" } } }";
+        let err = parse(&format!("{}, {external}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
+        assert!(err.starts_with("spectra.locate"), "{err}");
+    }
+
+    #[test]
+    fn builtin_configs_are_valid_and_resolve_variants() {
+        let configs = crate::builtin::configs();
+        assert!(configs.iter().all(|config| config.validate().is_ok()));
+        let columnbands = configs.iter().find(|c| c.name == "xpqy-columnbands").unwrap();
+        let infrared = columnbands.resolve(&grid(88)).unwrap();
+        assert_eq!(infrared.device_kind, DeviceKind::Infrared);
+        assert_eq!(infrared.performance.layout.band_width, Some(11));
+        assert_eq!((infrared.performance.fields.j, infrared.performance.fields.eqe), (7, 5));
+        let visible = columnbands.resolve(&grid(320)).unwrap();
+        assert_eq!(visible.device_kind, DeviceKind::Visible);
+        assert_eq!(visible.performance.layout.band_width, Some(40));
+        assert!(columnbands.matcher.check(&grid(40)).is_err());
+    }
+}

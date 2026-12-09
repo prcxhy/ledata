@@ -1,0 +1,36 @@
+{
+  "name": "xpqy-rowblocks",
+  "files": { "include": ["*.xlsx"] },
+  "reader": { "kind": "spreadsheet" },
+  "match": { "min_rows": 2 },
+  "chip_name": { "source": "filename_parts", "separator": ",", "index": 2 },
+  "device_kind": "visible",
+  "performance": {
+    "grid": { "select": "by_index", "index": 0 },
+    "layout": { "type": "row_bands", "separator": { "type": "blank_line", "trim": false } },
+    "record_axis": "along_rows",
+    "header": { "offset": 0, "size": 1 },
+    "fields": { "locator": "by_index", "u": 1, "j": 3, "luminance": 5, "eqe": 6 },
+    "transforms": ["clamp_nonneg", "eqe_gated_by_luminance"],
+    "device_name": { "source": "block_first_cell", "strip_chars": 4, "template": "S{text}@{chip}" },
+    "site_number": { "from": "rest_char", "index": 0 }
+  },
+  "spectra": {
+    "container": {
+      "kind": "external_file",
+      "reader": { "kind": "text", "delimiter": ",", "encoding": "utf8" }
+    },
+    "locate": { "strategy": "name_pattern", "stem_glob": "*VASpectrum,{chip}", "scope": "same_dir" },
+    "axis": "rows_voltage",
+    "device_split": { "type": "per_row_group", "group_size": "voltage_points" },
+    "align": { "device": "order", "voltage": "order" },
+    "coordinate": { "axis_row": 0, "skip_fields": 2, "data_start_row": 1 },
+    "window": [115, 770],
+    "check": {
+      "rows_equal": "devices_times_points",
+      "warnings": { "missing": "光谱文件缺失", "mismatch": "光谱文件不匹配", "unreadable": "光谱文件缺失" }
+    }
+  },
+  "device_slots": { "count": 8, "mapping": "site_minus_1", "tags": "letters" },
+  "empty_filter": "absent_by_layout"
+}

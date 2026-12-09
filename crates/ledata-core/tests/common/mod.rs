@@ -157,6 +157,50 @@ pub fn write_old_format_ex(dir: &Path, chip: &str, devices: &[OldDeviceSpec], em
     path
 }
 
+/// 生成旧格式 xlsx（可见光列位）：光谱 sheet 的名字与数据行数自定，用于触发"名字太短""sheet 比首个光谱 sheet 高"等情况。
+/// `as_text` 为真时数值以文本写入（解析器应按数值读取）。
+pub fn write_old_format_custom(dir: &Path, chip: &str, devices: &[OldDeviceSpec], sheets: &[(&str, usize)], as_text: bool) -> PathBuf {
+    let path = dir.join(format!("{chip}.xlsx"));
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let put = |sheet: &mut rust_xlsxwriter::Worksheet, row: u32, col: u16, value: f64| {
+        if as_text {
+            sheet.write_string(row, col, value.to_string()).unwrap();
+        } else {
+            sheet.write_number(row, col, value).unwrap();
+        }
+    };
+    let ws = wb.add_worksheet();
+    for col in 0..320u16 {
+        ws.write_string(0, col, "h").unwrap();
+    }
+    ws.write_string(1, 0, "u").unwrap();
+    for (d, dev) in devices.iter().enumerate() {
+        let base = (d * 40) as u16;
+        for i in 0..dev.u.len() {
+            let row = (2 + i) as u32;
+            put(ws, row, base, dev.u[i]);
+            put(ws, row, base + 2, dev.j[i]);
+            put(ws, row, base + 3, dev.lumi[i]);
+            put(ws, row, base + 4, dev.eqe[i]);
+        }
+    }
+    let points = devices[0].u.len();
+    for (name, rows) in sheets {
+        let sheet = wb.add_worksheet();
+        sheet.set_name(*name).unwrap();
+        sheet.write_string(0, 0, "wl").unwrap();
+        for w in 0..*rows {
+            let row = (w + 1) as u32;
+            put(sheet, row, 0, 500.0 + w as f64);
+            for v in 0..points {
+                put(sheet, row, 1 + v as u16, w as f64 * 0.1 + v as f64);
+            }
+        }
+    }
+    wb.save(&path).unwrap();
+    path
+}
+
 pub fn unique_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ledata_core_{}_{}_{}", tag, std::process::id(), chrono_suffix()));
     fs::create_dir_all(&dir).unwrap();

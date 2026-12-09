@@ -1,0 +1,410 @@
+//! 配置驱动的解析引擎。一份配置描述一种表格格式；解析失败（含"配置不适用"）统一返回 Err(())，
+//! 由入口层决定尝试下一份配置还是报"格式不受支持"。读取层之上的步骤只认 Grid。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use calamine::{Reader, Xlsx, open_workbook};
+
+use crate::format::*;
+use crate::grid::Grid;
+use crate::model::{Chip, DeviceData};
+use crate::ops;
+
+/// 目录里的一个条目
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    pub file_name: String,
+    pub path: PathBuf,
+}
+
+/// 待解析的数据文件及其所在目录
+pub struct FileContext<'a> {
+    pub path: &'a Path,
+    pub file_name: String,
+    /// 文件名主干（不含目录与扩展名）
+    pub stem: String,
+    /// 所在目录的全部条目，光谱文件在这里定位
+    pub dir: &'a [DirEntry],
+}
+
+/// Err(())：配置不适用，或数据不合该格式
+pub type NotApplicable = ();
+
+/// 文件名主干（不含目录与扩展名）
+pub fn stem_of(file_name: &str) -> String {
+    Path::new(file_name).file_stem().and_then(|s| s.to_str()).map(str::to_string).unwrap_or_else(|| file_name.to_string())
+}
+
+/// 依次尝试适用于该文件名的各份配置。
+/// Err(()) 是有意的：这里只需要"不适用、换下一份"的信号，报错文案由入口层统一给出
+#[allow(clippy::result_unit_err)]
+pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<(Chip, Option<String>), NotApplicable> {
+    let mut applicable: Vec<&FormatConfig> = configs.iter().filter(|c| c.files.matches(&ctx.file_name)).collect();
+    applicable.sort_by_key(|config| std::cmp::Reverse(config.priority));
+    // 同一种读取器的结果只读一次
+    let mut cache: Vec<(FileReader, Vec<Grid>)> = Vec::new();
+    for config in applicable {
+        let read = match cache.iter().position(|(reader, _)| *reader == config.reader) {
+            Some(index) => index,
+            None => {
+                let grids = read_grids(&config.reader, ctx.path)?;
+                cache.push((config.reader.clone(), grids));
+                cache.len() - 1
+            }
+        };
+        if let Ok(parsed) = run(config, ctx, &cache[read].1) {
+            return Ok(parsed);
+        }
+    }
+    Err(())
+}
+
+fn read_grids(reader: &FileReader, path: &Path) -> Result<Vec<Grid>, NotApplicable> {
+    match reader {
+        FileReader::Spreadsheet => {
+            let mut workbook: Xlsx<_> = open_workbook(path).map_err(|_| ())?;
+            Ok(workbook.worksheets().into_iter().map(|(name, range)| { let mut grid = Grid::from(range); grid.name = Some(name); grid }).collect())
+        }
+        // 文本读取器在后续阶段接入
+        FileReader::Text { .. } => Err(()),
+    }
+}
+
+/// 性能网格里的一个器件数据块
+struct Block {
+    first_row: usize,
+    rows: usize,
+    first_col: usize,
+}
+
+/// 解析中的一个器件：已读入性能数据，可能带槽位号
+struct Draft {
+    device: DeviceData,
+    site: Option<usize>,
+}
+
+fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, Option<String>), NotApplicable> {
+    let perf_grid = match &cfg.performance.grid {
+        GridSelect::ByIndex { index } => grids.get(*index).ok_or(())?,
+    };
+    cfg.matcher.check(perf_grid).map_err(|_| ())?;
+    let cfg = &cfg.resolve(perf_grid).map_err(|_| ())?;
+    let chip_name = chip_name(&cfg.chip_name, &ctx.stem)?;
+    let is_vis = cfg.device_kind == DeviceKind::Visible;
+    let perf = &cfg.performance;
+
+    // 数据区从表头之后开始
+    let data_start = perf.header.offset.checked_add(perf.header.size).ok_or(())?;
+    let n_rows = perf_grid.height().checked_sub(data_start).ok_or(())?;
+    let blocks = layout_blocks(perf_grid, data_start, n_rows, &perf.layout)?;
+    let spectra = Spectra::open(&cfg.spectra, grids, ctx, &chip_name)?;
+
+    // 槽位号：取编号字符减 1，或按出现顺序
+    let site_of = |text: &str, order: usize| -> Result<Option<usize>, NotApplicable> {
+        Ok(match perf.site_number {
+            SiteNumber::RestChar { index } => Some(ops::digit_at(text, index).and_then(|d| d.checked_sub(1)).ok_or(())?),
+            SiteNumber::Order => Some(order),
+            SiteNumber::Unspecified => None,
+        })
+    };
+    let name_spec = &perf.device_name;
+    // 名字来源单元格为空、或不够要去掉的字符数，都算不适用（对照表 D5、D6）
+    let named = |raw: &str, order: usize| -> Result<(String, Option<usize>), NotApplicable> {
+        let text = ops::strip_name(raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars).ok_or(())?;
+        let site = site_of(text, order)?;
+        Ok((ops::render_name(&name_spec.template, text, &chip_name), site))
+    };
+
+    let mut drafts: Vec<Draft> = Vec::new();
+    match (&cfg.device_slots.count, &spectra) {
+        // 器件清单取自光谱网格：个数与名字来自网格，列块按序配对
+        (Count::PairedGrids, Spectra::SameFile { paired, .. }) => {
+            let spc_length = spectra_rows(paired);
+            for (i, grid) in paired.iter().enumerate() {
+                let raw = grid.name.as_deref().ok_or(())?;
+                let (name, site) = named(raw, i)?;
+                let mut device = DeviceData::new(&name, is_vis, n_rows, spc_length);
+                if let Some(block) = blocks.get(i) {
+                    read_performance(perf_grid, block, perf, &mut device)?;
+                }
+                drafts.push(Draft { device, site });
+            }
+        }
+        (Count::PairedGrids, _) => return Err(()),
+        _ => {
+            for (i, block) in blocks.iter().enumerate() {
+                let raw = perf_grid.cell(block.first_row, 0).as_text().ok_or(())?;
+                let (name, site) = named(&raw, i)?;
+                let mut device = DeviceData::new(&name, is_vis, block.rows, 0);
+                read_performance(perf_grid, block, perf, &mut device)?;
+                drafts.push(Draft { device, site });
+            }
+        }
+    }
+    // 一个器件都没有：表格不合该格式（旧实现在"旧格式没有光谱 sheet"时会返回空芯片，对照表 D13）
+    if drafts.is_empty() {
+        return Err(());
+    }
+
+    let mut warning = None;
+    match &spectra {
+        Spectra::None => {}
+        Spectra::SameFile { paired, spec } => {
+            let spc_length = spectra_rows(paired);
+            let coord = spec.coordinate;
+            let axis_column = coord.axis_column.ok_or(())?;
+            for (i, draft) in drafts.iter_mut().enumerate() {
+                let Some(grid) = paired.get(i) else { break };
+                for index in 0..grid.height().saturating_sub(coord.data_start_row) {
+                    // 行数以首个非空光谱网格为准（对照表 D8）
+                    if index >= spc_length {
+                        break;
+                    }
+                    let row = coord.data_start_row + index;
+                    draft.device.wavelength[index] = grid.cell(row, axis_column).as_f64().unwrap_or(0.0);
+                    for (v, intensities) in draft.device.spectra.iter_mut().enumerate() {
+                        intensities[index] = grid.cell(row, coord.skip_fields + v).as_f64().unwrap_or(0.0);
+                    }
+                }
+            }
+        }
+        Spectra::External { table, warning: found, spec } => {
+            warning = found.clone();
+            if let Some(table) = table {
+                let points = drafts.first().map_or(0, |d| d.device.u.len());
+                let window = spec.window;
+                // 波长表头不足 3 个字段或不足窗口、行数对不上：整份光谱按"不匹配"处理（对照表 D3）
+                let usable = !table.wavelength.is_empty()
+                    && table.rows.len() == drafts.len() * points
+                    && window.is_none_or(|w| table.wavelength.len() >= w.end);
+                if usable {
+                    let (start, end) = window.map_or((0, usize::MAX), |w| (w.start, w.end));
+                    let wavelength = ops::window(&table.wavelength, start, end).to_vec();
+                    for (i, draft) in drafts.iter_mut().enumerate() {
+                        draft.device.wavelength = wavelength.clone();
+                        for (index, intensities) in draft.device.spectra.iter_mut().enumerate() {
+                            if let Some(source) = table.rows.get(i * points + index) {
+                                *intensities = ops::window(source, start, end).to_vec();
+                            }
+                        }
+                    }
+                } else {
+                    warning = Some(format!("{} {}", ctx.stem, spec.mismatch_text()));
+                }
+            }
+        }
+    }
+
+    // 空器件过滤必须在电压截断之前（与旧实现一致）
+    let keep = |draft: &Draft| match cfg.empty_filter {
+        EmptyFilter::FilterNoValidPoint => draft.device.u.iter().zip(draft.device.luminance.iter()).any(|(u, l)| *u > 0.0 && *l > 0.0),
+        EmptyFilter::AbsentByLayout => true,
+    };
+    let sites: Vec<Option<usize>> = drafts.iter().map(|draft| draft.site).collect();
+    let found: Vec<Option<DeviceData>> = drafts.into_iter().map(|draft| keep(&draft).then_some(draft.device)).collect();
+
+    let count = match cfg.device_slots.count {
+        Count::Number(n) => n,
+        _ => found.len(),
+    };
+    let mut devices: Vec<Option<DeviceData>> = match cfg.device_slots.mapping {
+        Mapping::Order => {
+            let mut devices = found;
+            devices.resize(count, None);
+            devices
+        }
+        Mapping::SiteMinus1 => {
+            // 编号必须落在槽位范围内（旧实现在此处崩溃，对照表 D4）
+            if sites.iter().flatten().any(|site| *site >= count) {
+                return Err(());
+            }
+            // 先标记、后按序填充（与旧实现一致，含编号重复的情况）
+            let mut marked = vec![false; count];
+            for site in sites.iter().flatten() {
+                marked[*site] = true;
+            }
+            let mut rest = found.into_iter();
+            (0..count).map(|slot| if marked[slot] { rest.next().flatten() } else { None }).collect()
+        }
+    };
+    for device in devices.iter_mut().flatten() {
+        device.remove_invalid_voltage();
+        device.calc_summary_data();
+    }
+    Ok((Chip { name: chip_name, devices }, warning))
+}
+
+fn layout_blocks(grid: &Grid, data_start: usize, n_rows: usize, layout: &Layout) -> Result<Vec<Block>, NotApplicable> {
+    Ok(match layout.kind {
+        LayoutKind::ColumnBands => {
+            let band_width = layout.band_width.filter(|w| *w > 0).ok_or(())?;
+            // 只取完整落在网格内的列块
+            (0..grid.width() / band_width).map(|i| Block { first_row: data_start, rows: n_rows, first_col: i * band_width }).collect()
+        }
+        LayoutKind::RowBands => {
+            let separator = layout.separator.as_ref().ok_or(())?;
+            let SeparatorKind::BlankLine = separator.kind;
+            ops::row_bands(grid, data_start, separator.trim)
+                .into_iter()
+                .map(|(from, to)| Block { first_row: from, rows: to - from, first_col: 0 })
+                .collect()
+        }
+    })
+}
+
+fn read_performance(grid: &Grid, block: &Block, perf: &PerformanceSpec, device: &mut DeviceData) -> Result<(), NotApplicable> {
+    let fields = &perf.fields;
+    let Locator::ByIndex = fields.locator;
+    // 配置声明的字段必须落在网格内（旧实现在这里越界崩溃）
+    let needed = block.first_col + fields.u.max(fields.j).max(fields.luminance).max(fields.eqe);
+    if needed >= grid.width() {
+        return Err(());
+    }
+    for (index, row) in (block.first_row..block.first_row + block.rows).enumerate() {
+        let value = |col: usize| grid.cell(row, block.first_col + col).as_f64().unwrap_or(0.0);
+        let (u, mut j, mut luminance, mut eqe) = (value(fields.u), value(fields.j), value(fields.luminance), value(fields.eqe));
+        for transform in &perf.transforms {
+            match transform {
+                Transform::ClampNonneg => {
+                    j = j.max(0.0);
+                    luminance = luminance.max(0.0);
+                    eqe = eqe.max(0.0);
+                }
+                Transform::EqeGatedByLuminance => {
+                    // 写成 !(x > 0.0) 而不是 x <= 0.0：与旧实现逐字对应，NaN 也按"亮度不大于 0"处理
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    if !(luminance > 0.0) {
+                        eqe = 0.0;
+                    }
+                }
+            }
+        }
+        device.u[index] = u;
+        device.j[index] = j;
+        device.luminance[index] = luminance;
+        device.eqe[index] = eqe;
+    }
+    Ok(())
+}
+
+fn chip_name(spec: &ChipName, stem: &str) -> Result<String, NotApplicable> {
+    match spec {
+        ChipName::FileStem => Ok(stem.to_string()),
+        ChipName::FilenameParts { separator, index } => stem.split(separator.as_str()).nth(*index).map(str::to_string).ok_or(()),
+    }
+}
+
+// ---------- 光谱 ----------
+
+/// 已定位的光谱来源
+enum Spectra<'a> {
+    None,
+    /// 同文件的其他网格：与器件按序配对
+    SameFile { paired: Vec<&'a Grid>, spec: &'a SpectraSpec },
+    /// 独立文本文件；warning 为 Some 时整份光谱不可用
+    External { table: Option<TextTable>, warning: Option<String>, spec: &'a SpectraSpec },
+}
+
+/// 独立光谱文件读成的数值表：波长轴 + 逐行强度（都已去掉前缀字段，未裁窗口）
+struct TextTable {
+    wavelength: Vec<f64>,
+    rows: Vec<Vec<f64>>,
+}
+
+impl<'a> Spectra<'a> {
+    fn open(spec: &'a SpectraSpec, grids: &'a [Grid], ctx: &FileContext, chip_name: &str) -> Result<Self, NotApplicable> {
+        Ok(match &spec.container {
+            Container::None => Spectra::None,
+            Container::SameFileGrids { from_index } => Spectra::SameFile { paired: grids.iter().skip(*from_index).collect(), spec },
+            Container::ExternalFile { reader } => {
+                let (table, warning) = open_external(spec, reader, ctx, chip_name)?;
+                Spectra::External { table, warning, spec }
+            }
+        })
+    }
+}
+
+/// 光谱行数：首个非空光谱网格的行数减 1；一个都没有则为 1
+fn spectra_rows(paired: &[&Grid]) -> usize {
+    paired.iter().find(|grid| grid.height() > 0).map_or(1, |grid| grid.height() - 1)
+}
+
+fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<(Option<TextTable>, Option<String>), NotApplicable> {
+    let locate = spec.locate.as_ref().ok_or(())?;
+    let FileReader::Text { delimiter, .. } = reader else { return Err(()) };
+    if delimiter != "," {
+        return Err(());
+    }
+    let pattern = locate.stem_glob.as_deref().ok_or(())?.replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
+
+    // 同一芯片有多个匹配时取文件名排序后的第一个（对照表 D11）
+    let mut hits: Vec<&DirEntry> = ctx.dir
+        .iter()
+        .filter(|entry| ops::wildcard_match(&pattern, &stem_of(&entry.file_name)) && has_extension(&locate.extensions, &entry.file_name))
+        .collect();
+    hits.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+
+    let (text, unreadable) = match hits.first() {
+        Some(entry) => match fs::read_to_string(&entry.path) {
+            Ok(text) => (text, false),
+            // 读不出来（含不是 UTF-8）按读不了处理（对照表 D1）
+            Err(_) => (String::new(), true),
+        },
+        None => (String::new(), false),
+    };
+    let warn = |text: &str| Some(format!("{} {}", ctx.stem, text));
+    if unreadable {
+        return Ok((None, warn(spec.unreadable_text())));
+    }
+    // 找不到文件与文件内容为空是同一回事
+    if text.is_empty() {
+        return Ok((None, warn(spec.missing_text())));
+    }
+    match read_text_table(&text, spec.coordinate.skip_fields) {
+        Some(table) => Ok((Some(table), None)),
+        // 文件里没有换行符（对照表 D2）
+        None => Ok((None, warn(spec.mismatch_text()))),
+    }
+}
+
+fn has_extension(allowed: &[String], file_name: &str) -> bool {
+    allowed.is_empty()
+        || Path::new(file_name).extension().and_then(|e| e.to_str()).is_some_and(|ext| allowed.iter().any(|a| a.eq_ignore_ascii_case(ext)))
+}
+
+/// 独立光谱文本文件。P0 只有一种读法，与旧实现的拆分规则一一对应：首行是波长表头，其余按空白切成一行行记录，
+/// 字段用逗号分隔，数值按标准规则解析（失败记 0）。通用文本读取器接入后替换这里并重跑对拍。
+fn read_text_table(text: &str, skip_fields: usize) -> Option<TextTable> {
+    let (axis, data) = text.split_once('\n')?;
+    let number = |piece: &str| piece.parse::<f64>().unwrap_or(0.0);
+    Some(TextTable {
+        wavelength: axis.trim().split(',').skip(skip_fields).map(number).collect(),
+        rows: data.split_whitespace().map(|record| record.split(',').skip(skip_fields).map(number).collect()).collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_table_mirrors_legacy_split() {
+        let text = "SiteNumber,Voltage(V),200.5,201.5\r\nSite1,0.0,1.5,2.5\r\nSite1,0.2,3.5,x\r\n";
+        let table = read_text_table(text, 2).unwrap();
+        assert_eq!(table.wavelength, vec![200.5, 201.5]);
+        assert_eq!(table.rows, vec![vec![1.5, 2.5], vec![3.5, 0.0]]);
+        // 没有换行符
+        assert!(read_text_table("SiteNumber,Voltage(V)", 2).is_none());
+    }
+
+    #[test]
+    fn stem_and_extension() {
+        assert_eq!(stem_of("20260703 101750,Data,c1.xlsx"), "20260703 101750,Data,c1");
+        let any: Vec<String> = vec![];
+        assert!(has_extension(&any, "a.CSV"));
+        let csv = vec!["csv".to_string()];
+        assert!(has_extension(&csv, "a.CSV"));
+        assert!(!has_extension(&csv, "a.xlsx"));
+    }
+}
