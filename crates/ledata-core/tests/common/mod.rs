@@ -96,35 +96,49 @@ pub struct OldDeviceSpec {
     pub eqe: Vec<f64>,
 }
 
-/// 生成旧格式 xlsx（vis）。empty_device 指定的器件全 0（解析后应为 None）。
+/// 旧格式变体：可见光（320 列，列块宽 40）/ 红外（88 列，列块宽 11）；光谱 sheet 个数可与列块数不同
+pub struct OldVariant {
+    pub infrared: bool,
+    pub sheet_count: usize,
+}
+
+/// 生成旧格式 xlsx（可见光，光谱 sheet 数 = 器件数）。empty_device 指定的器件全 0（解析后应为 None）。
 pub fn write_old_format(dir: &Path, chip: &str, devices: &[OldDeviceSpec], empty_device: Option<usize>) -> PathBuf {
+    write_old_format_ex(dir, chip, devices, empty_device, OldVariant { infrared: false, sheet_count: devices.len() })
+}
+
+pub fn write_old_format_ex(dir: &Path, chip: &str, devices: &[OldDeviceSpec], empty_device: Option<usize>, variant: OldVariant) -> PathBuf {
     let path = dir.join(format!("{chip}.xlsx"));
     let mut wb = rust_xlsxwriter::Workbook::new();
     let ws = wb.add_worksheet();
 
-    // 宽度必须 320：首行写满表头
-    for c in 0..320u16 {
+    // 主表宽度是格式特征：可见光 320 列，红外 88 列。首行写满表头
+    let (width, band_width): (u16, u16) = if variant.infrared { (88, 11) } else { (320, 40) };
+    for c in 0..width {
         ws.write(0, c, "h").unwrap();
     }
     ws.write(1, 0, "u").unwrap();
 
+    // 列块内字段位置：可见光 U/J/亮度/EQE = +0/+2/+3/+4；红外 U/EQE/辐照度/J = +0/+5/+6/+7
+    let (o_j, o_lumi, o_eqe): (u16, u16, u16) = if variant.infrared { (7, 6, 5) } else { (2, 3, 4) };
+
     let l = devices[0].u.len() as u32;
     for (d, dev) in devices.iter().enumerate() {
         let empty = empty_device == Some(d);
-        let base = (d * 40) as u16;
+        let base = (d as u16) * band_width;
         for i in 0..l {
             let row = 2 + i;
             ws.write(row, base, if empty { 0.0 } else { dev.u[i as usize] }).unwrap();
-            ws.write(row, base + 2, if empty { 0.0 } else { dev.j[i as usize] }).unwrap();
-            ws.write(row, base + 3, if empty { 0.0 } else { dev.lumi[i as usize] }).unwrap();
-            ws.write(row, base + 4, if empty { 0.0 } else { dev.eqe[i as usize] }).unwrap();
+            ws.write(row, base + o_j, if empty { 0.0 } else { dev.j[i as usize] }).unwrap();
+            ws.write(row, base + o_lumi, if empty { 0.0 } else { dev.lumi[i as usize] }).unwrap();
+            ws.write(row, base + o_eqe, if empty { 0.0 } else { dev.eqe[i as usize] }).unwrap();
         }
     }
     wb.save(&path).unwrap();
 
-    // 光谱 sheets：SiteA..SiteH
+    // 光谱 sheets：SiteA、SiteB……按 sheet_count 生成（可与列块数不同）
     let spc = 4usize;
-    for (d, _dev) in devices.iter().enumerate() {
+    for d in 0..variant.sheet_count {
         let name = format!("Site{}", char::from(b'A' + d as u8));
         let sheet = wb.add_worksheet();
         sheet.set_name(&name).unwrap();

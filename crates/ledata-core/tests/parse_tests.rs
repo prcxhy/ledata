@@ -439,3 +439,79 @@ fn parse_dir_mixed_with_irrelevant_files_reports_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------- 旧格式语料补充（对照表 §1 的缺口）：钉住现有行为 ----------
+
+#[test]
+fn old_format_infrared_variant() {
+    let dir = unique_temp_dir("old_ir");
+    let devices: Vec<OldDeviceSpec> = (0..8)
+        .map(|d| OldDeviceSpec {
+            u: vec![0.0, 1.0, 2.0],
+            j: vec![0.1, 0.2, 0.3].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            lumi: vec![0.0, 10.0, 20.0].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            eqe: vec![0.0, 5.0, 4.0].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+        })
+        .collect();
+    let path = write_old_format_ex(&dir, "oldir", &devices, None, OldVariant { infrared: true, sheet_count: 8 });
+
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert!(warning.is_none());
+    assert_eq!(chip.devices.len(), 8);
+    assert!(chip.devices.iter().all(|d| d.as_ref().map_or(true, |d| !d.is_vis)));
+    let d5 = chip.devices[5].as_ref().unwrap();
+    // 红外：第 6 个列块（起点 55）的辐照度落在 luminance 字段，EQE/J 的列位与可见光不同
+    assert_eq!(d5.name, "F@oldir");
+    assert_eq!(d5.u, vec![0.0, 1.0, 2.0]);
+    assert_eq!(d5.j, vec![0.1 * 6.0, 0.2 * 6.0, 0.3 * 6.0]);
+    assert_eq!(d5.luminance, vec![0.0, 60.0, 120.0]);
+    assert_eq!(d5.eqe, vec![0.0, 30.0, 24.0]);
+    // 光谱 sheet 的组织与可见光相同
+    assert_eq!(d5.wavelength, vec![500.0, 501.0, 502.0, 503.0]);
+    assert_eq!(d5.spectra.len(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn old_format_fewer_spectra_sheets_than_bands() {
+    // 只有 3 个光谱 sheet：器件清单取自光谱 sheet，所以只有 3 个器件，且只读前 3 个列块
+    let dir = unique_temp_dir("old_few");
+    let devices: Vec<OldDeviceSpec> = (0..8)
+        .map(|d| OldDeviceSpec {
+            u: vec![d as f64, d as f64 + 1.0, d as f64 + 2.0],
+            j: vec![0.5; 3],
+            lumi: vec![0.0, 10.0, 20.0],
+            eqe: vec![0.0, 5.0, 4.0],
+        })
+        .collect();
+    let path = write_old_format_ex(&dir, "few", &devices, None, OldVariant { infrared: false, sheet_count: 3 });
+
+    let (chip, _) = parse_file(&path).unwrap();
+    assert_eq!(chip.devices.len(), 3);
+    let d2 = chip.devices[2].as_ref().unwrap();
+    assert_eq!(d2.name, "C@few");
+    assert_eq!(d2.u, vec![2.0, 3.0, 4.0]); // 第 3 个列块，而不是末尾的列块
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn old_format_more_spectra_sheets_than_bands() {
+    // 10 个光谱 sheet：多出的两个器件没有列块，数据全零，被空器件过滤掉
+    let dir = unique_temp_dir("old_many");
+    let devices: Vec<OldDeviceSpec> = (0..8)
+        .map(|d| OldDeviceSpec {
+            u: vec![0.0, 1.0, 2.0],
+            j: vec![0.1, 0.2, 0.3].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            lumi: vec![0.0, 10.0, 20.0].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            eqe: vec![0.0, 5.0, 4.0],
+        })
+        .collect();
+    let path = write_old_format_ex(&dir, "many", &devices, None, OldVariant { infrared: false, sheet_count: 10 });
+
+    let (chip, _) = parse_file(&path).unwrap();
+    assert_eq!(chip.devices.len(), 10);
+    assert_eq!(chip.devices[7].as_ref().unwrap().name, "H@many");
+    assert!(chip.devices[..8].iter().all(|d| d.is_some()));
+    assert!(chip.devices[8..].iter().all(|d| d.is_none()));
+    std::fs::remove_dir_all(&dir).ok();
+}
