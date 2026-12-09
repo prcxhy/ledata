@@ -587,3 +587,91 @@ fn data_rule_non_numeric_first_cell() {
     assert_eq!(chip.devices[0].as_ref().unwrap().u, vec![0.2, 0.4]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------- P6 按表头文字定位字段 ----------
+
+/// 换一种列顺序的表头：[Site, EQE, 亮度, 电压, 电流]
+fn titles_shuffled() -> Vec<Option<Val>> {
+    [T("Site"), T("EQE(%)"), T("Luminance"), T("VOLT(V)"), T("CURR(mA)")].into_iter().map(Some).collect()
+}
+
+/// 完整列名、常规顺序：[Site, 电压, 电流, 亮度, EQE]
+fn titles_full() -> Vec<Option<Val>> {
+    [T("Site"), T("VOLT(V)"), T("CURR(mA)"), T("Luminance"), T("EQE(%)")].into_iter().map(Some).collect()
+}
+
+/// 记录按 [名称, EQE, 亮度, U, J] 的顺序摆放
+fn record_shuffled(d: usize, i: usize) -> Vec<Option<Val>> {
+    let cells = record(d, i);
+    vec![cells[0], cells[4], cells[3], cells[1], cells[2]]
+}
+
+fn by_header_config() -> Json {
+    let mut config = base_config();
+    config["performance"]["fields"] = serde_json::json!({ "locator": "by_header_text", "u": "volt", "j": "curr", "luminance": "lum", "eqe": "eqe" });
+    config
+}
+
+#[test]
+fn fields_located_by_header_text() {
+    let dir = unique_temp_dir("p05_header_text");
+    let expected = json(&expected_chip());
+    // 列序打乱
+    let mut shuffled = vec![titles_shuffled()];
+    for d in 1..=2 {
+        if d == 2 {
+            shuffled.push(vec![None; 5]);
+        }
+        for i in 0..3 {
+            shuffled.push(record_shuffled(d, i));
+        }
+    }
+    // 每个器件块各带一行表头，而且两块的列序不同
+    let mut per_block = vec![titles_full()];
+    per_block.extend((0..3).map(|i| record(1, i)));
+    per_block.push(titles_shuffled());
+    per_block.extend((0..3).map(|i| record_shuffled(2, i)));
+    // 左右并排，两个列块的表头列序不同
+    let mut side_by_side_mixed = vec![titles_full().into_iter().chain(titles_shuffled()).collect()];
+    for i in 0..3 {
+        side_by_side_mixed.push(record(1, i).into_iter().chain(record_shuffled(2, i)).collect());
+    }
+    let bands = serde_json::json!({ "type": "row_bands", "separator": { "type": "blank_line" } });
+    let cases: [(&str, Sheet, Json); 3] = [
+        ("shuffled", shuffled, bands.clone()),
+        ("per_block", per_block, bands),
+        ("side_by_side", side_by_side_mixed, serde_json::json!({ "type": "column_bands", "band_width": 5 })),
+    ];
+    for (name, sheet, layout) in &cases {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_sheet(&sub, "c1", sheet);
+        let mut config = by_header_config();
+        config["performance"]["layout"] = layout.clone();
+        let (chip, warning) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(warning, None, "{name}");
+        assert_eq!(json(&chip), expected, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- S2 光谱文件定位 same_stem ----------
+
+#[test]
+fn spectra_located_by_same_stem() {
+    // 光谱文件与数据文件同主干、扩展名不同。同目录里还有一个同扩展名、不同主干的文件，不应被选中
+    let dir = unique_temp_dir("p05_same_stem");
+    let path = write_sheet(&dir, "c1", &stacked());
+    std::fs::write(dir.join("c1.csv"), voltage_csv()).unwrap();
+    std::fs::write(dir.join("c9.csv"), wavelength_csv(1)).unwrap();
+    let mut config = spectra_config(
+        "rows_voltage",
+        serde_json::json!({ "type": "per_row_group", "group_size": "voltage_points" }),
+        serde_json::json!({ "axis_row": 0, "skip_fields": 2, "data_start_row": 1 }),
+    );
+    config["spectra"]["locate"] = serde_json::json!({ "strategy": "same_stem", "extensions": ["csv"] });
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_spectra(&chip);
+    std::fs::remove_dir_all(&dir).ok();
+}

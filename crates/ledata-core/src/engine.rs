@@ -80,6 +80,8 @@ struct Block {
     /// 块内的数据行号
     rows: Vec<usize>,
     first_col: usize,
+    /// 块的列数（列块布局 = 列块宽度），按表头找字段时只在这一段里找
+    width: usize,
 }
 
 /// 解析中的一个器件：已读入性能数据，可能带槽位号
@@ -173,7 +175,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     for (index, block) in blocks.iter().enumerate() {
         let (name, site) = named(index, block)?;
         let mut device = DeviceData::new(&name, is_vis, block.rows.len(), spc_length);
-        read_performance(&perf_grids, block, perf, &mut device)?;
+        read_performance(&perf_grids, block, perf, header_last, &mut device)?;
         drafts.push(Draft { device, site, has_spectra: false });
     }
     // 一个器件都没有：表格不合该格式
@@ -287,7 +289,25 @@ fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, header_last:
     let data_end = data_end(grid, data_start, rules);
     // 与最后一个表头行相同的行不算数据
     let header = header_last.map(|row| row_texts(grid, row));
-    let is_skipped = |row: usize| rules.skip_repeated_header && header.as_ref().is_some_and(|texts| texts == &row_texts(grid, row));
+    // 按表头定位字段时：一行里同时出现四个字段的关键字，就是一行表头。
+    // 这样每个器件块各带表头、甚至各块列序不同的表也能认，表头行不会混进数据
+    let keywords: Vec<String> = [&perf.fields.u, &perf.fields.j, &perf.fields.luminance, &perf.fields.eqe]
+        .into_iter()
+        .filter_map(|field| match field {
+            FieldLoc::Header(text) => Some(text.trim().to_lowercase()),
+            FieldLoc::Index(_) => None,
+        })
+        .collect();
+    let is_header_row = |row: usize| {
+        if keywords.len() < 4 {
+            return false;
+        }
+        let texts: Vec<String> = row_texts(grid, row).iter().map(|text| text.trim().to_lowercase()).collect();
+        keywords.iter().all(|keyword| texts.iter().any(|text| text.contains(keyword)))
+    };
+    let is_skipped = |row: usize| {
+        is_header_row(row) || (rules.skip_repeated_header && header.as_ref().is_some_and(|texts| texts == &row_texts(grid, row)))
+    };
     // 块内首格不是数值的行起不算数据
     let cut = |first_col: usize, mut rows: Vec<usize>| {
         if rules.stop_at_non_numeric_first_cell {
@@ -297,14 +317,14 @@ fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, header_last:
         rows
     };
     let rows: Vec<usize> = (data_start..data_end).filter(|&row| !is_skipped(row)).collect();
-    let block = |rows: Vec<usize>, first_col| Block { grid: grid_index, rows, first_col };
+    let block = |rows: Vec<usize>, first_col, width| Block { grid: grid_index, rows, first_col, width };
     let mut blocks = match layout.kind {
         // 整张表的数据区就是一个器件；per_grid 时调用方会对每个网格各调一次，效果相同
-        LayoutKind::WholeGrid | LayoutKind::PerGrid => vec![block(cut(0, rows), 0)],
+        LayoutKind::WholeGrid | LayoutKind::PerGrid => vec![block(cut(0, rows), 0, grid.width())],
         LayoutKind::ColumnBands => {
             let band_width = layout.band_width.filter(|w| *w > 0).ok_or(())?;
             // 只取完整落在网格内的列块
-            (0..grid.width() / band_width).map(|i| block(cut(i * band_width, rows.clone()), i * band_width)).collect()
+            (0..grid.width() / band_width).map(|i| block(cut(i * band_width, rows.clone()), i * band_width, band_width)).collect()
         }
         LayoutKind::RowBands => {
             let separator = layout.separator.as_ref().ok_or(())?;
@@ -312,7 +332,7 @@ fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, header_last:
             let trim = separator.trim;
             ops::row_bands(grid, data_start, data_end, |row| is_skipped(row) || ops::blank_first_cell(grid, row, trim))
                 .into_iter()
-                .map(|(from, to)| block(cut(0, (from..to).filter(|&row| !is_skipped(row)).collect()), 0))
+                .map(|(from, to)| block(cut(0, (from..to).filter(|&row| !is_skipped(row)).collect()), 0, grid.width()))
                 .collect()
         }
     };
@@ -333,42 +353,64 @@ fn data_end(grid: &Grid, data_start: usize, rules: &DataRules) -> usize {
 }
 
 /// 一行的文本，取不出文本的单元格记空串
+/// 一行的文本，取不出文本的单元格记空串
 fn row_texts(grid: &Grid, row: usize) -> Vec<String> {
     (0..grid.width()).map(|col| grid.cell(row, col).as_text().unwrap_or_default()).collect()
 }
 
-fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &PerformanceSpec, device: &mut DeviceData) -> Result<(), NotApplicable> {
+/// 表头行里第一列文字含 `keyword` 的列（忽略大小写与首尾空白），只在 `cols` 范围里找
+fn header_column(grid: &Grid, row: usize, cols: Range<usize>, keyword: &str) -> Option<usize> {
+    let wanted = keyword.trim().to_lowercase();
+    let end = cols.end.min(grid.width());
+    (cols.start.min(end)..end).find(|&col| grid.cell(row, col).as_text().is_some_and(|text| text.trim().to_lowercase().contains(&wanted)))
+}
+
+fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &PerformanceSpec, header_last: Option<usize>, device: &mut DeviceData) -> Result<(), NotApplicable> {
     let grid = &grids[block.grid];
     let fields = &perf.fields;
-    let Locator::ByIndex = fields.locator;
+    // 四个字段在网格里的列号
+    let column = |field: &FieldLoc| -> Result<usize, NotApplicable> {
+        match field {
+            FieldLoc::Index(index) => Ok(block.first_col + index),
+            // 先看紧挨着块上方的行（每个器件块各带表头的情况），再看全局表头行
+            FieldLoc::Header(text) => {
+                let above = block.rows.first().and_then(|&row| row.checked_sub(1));
+                [above, header_last]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|row| header_column(grid, row, block.first_col..block.first_col + block.width, text))
+                    .ok_or(())
+            }
+        }
+    };
+    let (u, j, luminance, eqe) = (column(&fields.u)?, column(&fields.j)?, column(&fields.luminance)?, column(&fields.eqe)?);
     // 配置声明的字段必须落在网格内（旧实现在这里越界崩溃）
-    let needed = block.first_col + fields.u.max(fields.j).max(fields.luminance).max(fields.eqe);
-    if needed >= grid.width() {
+    if fields.locator == Locator::ByIndex && u.max(j).max(luminance).max(eqe) >= grid.width() {
         return Err(());
     }
     for (index, &row) in block.rows.iter().enumerate() {
-        let value = |col: usize| grid.cell(row, block.first_col + col).as_f64().unwrap_or(0.0);
-        let (u, mut j, mut luminance, mut eqe) = (value(fields.u), value(fields.j), value(fields.luminance), value(fields.eqe));
+        let value = |col: usize| grid.cell(row, col).as_f64().unwrap_or(0.0);
+        let (volts, mut current, mut lum, mut eff) = (value(u), value(j), value(luminance), value(eqe));
         for transform in &perf.transforms {
             match transform {
                 Transform::ClampNonneg => {
-                    j = j.max(0.0);
-                    luminance = luminance.max(0.0);
-                    eqe = eqe.max(0.0);
+                    current = current.max(0.0);
+                    lum = lum.max(0.0);
+                    eff = eff.max(0.0);
                 }
                 Transform::EqeGatedByLuminance => {
                     // 写成 !(x > 0.0) 而不是 x <= 0.0：与旧实现逐字对应，NaN 也按"亮度不大于 0"处理
                     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-                    if !(luminance > 0.0) {
-                        eqe = 0.0;
+                    if !(lum > 0.0) {
+                        eff = 0.0;
                     }
                 }
             }
         }
-        device.u[index] = u;
-        device.j[index] = j;
-        device.luminance[index] = luminance;
-        device.eqe[index] = eqe;
+        device.u[index] = volts;
+        device.j[index] = current;
+        device.luminance[index] = lum;
+        device.eqe[index] = eff;
     }
     Ok(())
 }
@@ -547,12 +589,20 @@ fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chi
     if delimiter != "," {
         return Err(());
     }
-    let pattern = locate.stem_glob.as_deref().ok_or(())?.replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
-
     // 同一芯片有多个匹配时取文件名排序后的第一个（对照表 D11）
     let mut hits: Vec<&DirEntry> = ctx.dir
         .iter()
-        .filter(|entry| ops::wildcard_match(&pattern, &stem_of(&entry.file_name)) && has_extension(&locate.extensions, &entry.file_name))
+        .filter(|entry| {
+            let located = match locate.strategy {
+                Strategy::NamePattern => {
+                    let pattern = locate.stem_glob.as_deref().unwrap_or_default().replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
+                    ops::wildcard_match(&pattern, &stem_of(&entry.file_name))
+                }
+                // 与数据文件同主干、扩展名不同的文件；数据文件自己不算
+                Strategy::SameStem => stem_of(&entry.file_name) == ctx.stem && entry.path != ctx.path,
+            };
+            located && has_extension(&locate.extensions, &entry.file_name)
+        })
         .collect();
     hits.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 

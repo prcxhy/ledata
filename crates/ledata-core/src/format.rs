@@ -161,21 +161,55 @@ fn one() -> usize {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Locator {
+    /// 按列号：行块布局用网格内的列号，列块布局用块内偏移
     #[default]
     ByIndex,
+    /// 按表头文字：取表头行里含这段文字的第一列（忽略大小写与首尾空白）
+    #[serde(rename = "by_header_text")]
+    HeaderText,
 }
 
-/// 四个字段的列号。`by_index` 定位时，行块布局用网格内的绝对列号，列块布局用块内偏移。
+/// 字段位置的两种写法：列号，或表头文字。与 `locator` 保持一致
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldLoc {
+    Index(usize),
+    Header(String),
+}
+
+impl<'de> Deserialize<'de> for FieldLoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NumberOrText;
+        impl<'de> serde::de::Visitor<'de> for NumberOrText {
+            type Value = FieldLoc;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("列号（数字）或表头文字（字符串）")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<FieldLoc, E> {
+                usize::try_from(value).map(FieldLoc::Index).map_err(|_| E::custom("列号超出范围"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<FieldLoc, E> {
+                Ok(FieldLoc::Header(value.to_string()))
+            }
+        }
+        deserializer.deserialize_any(NumberOrText)
+    }
+}
+
+/// 四个字段（U、J、亮度、EQE）的位置：列号或表头文字，写法要与 `locator` 一致。
+/// 列号在行块布局里是网格内的列号，在列块布局里是块内偏移；
 /// `record_axis: along_columns` 时是转置后的列号，也就是原表的行号。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fields {
     #[serde(default)]
     pub locator: Locator,
-    pub u: usize,
-    pub j: usize,
-    pub luminance: usize,
-    pub eqe: usize,
+    pub u: FieldLoc,
+    pub j: FieldLoc,
+    pub luminance: FieldLoc,
+    pub eqe: FieldLoc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -276,7 +310,10 @@ pub enum Container {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
+    /// 按文件名主干的通配模式找
     NamePattern,
+    /// 与数据文件同主干、扩展名不同的文件
+    SameStem,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -585,10 +622,10 @@ pub struct LayoutPatch {
 pub struct FieldPatch {
     #[serde(default)]
     pub locator: Option<Locator>,
-    pub u: usize,
-    pub j: usize,
-    pub luminance: usize,
-    pub eqe: usize,
+    pub u: FieldLoc,
+    pub j: FieldLoc,
+    pub luminance: FieldLoc,
+    pub eqe: FieldLoc,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -690,10 +727,10 @@ impl FormatConfig {
                 if let Some(fields) = &patch.fields {
                     config.performance.fields = Fields {
                         locator: fields.locator.unwrap_or(config.performance.fields.locator),
-                        u: fields.u,
-                        j: fields.j,
-                        luminance: fields.luminance,
-                        eqe: fields.eqe,
+                        u: fields.u.clone(),
+                        j: fields.j.clone(),
+                        luminance: fields.luminance.clone(),
+                        eqe: fields.eqe.clone(),
                     };
                 }
                 if let Some(device_name) = &patch.device_name {
@@ -765,6 +802,21 @@ impl FormatConfig {
             return Err("performance.device_name.fallback：只有 source = paired_grid_name 用得到 fallback；其他来源拿不到文本说明表格不合该格式".into());
         }
         check_template("performance.device_name.template", &name.template)?;
+        // 字段的写法要与定位方式一致
+        let by_header = matches!(perf.fields.u, FieldLoc::Header(_));
+        let consistent = [&perf.fields.u, &perf.fields.j, &perf.fields.luminance, &perf.fields.eqe]
+            .iter()
+            .all(|field| matches!(field, FieldLoc::Header(_)) == by_header);
+        let expected = match perf.fields.locator {
+            Locator::ByIndex => "by_index 时四个字段都要写列号",
+            Locator::HeaderText => "by_header_text 时四个字段都要写表头文字",
+        };
+        if !consistent || by_header != (perf.fields.locator == Locator::HeaderText) {
+            return Err(format!("performance.fields：{expected}"));
+        }
+        if perf.fields.locator == Locator::HeaderText && perf.header.size == 0 {
+            return Err("performance.header：by_header_text 需要至少一行表头（header.size 不能为 0）".into());
+        }
         if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
             return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char）".into());
         }
@@ -793,8 +845,17 @@ impl FormatConfig {
                 let Some(locate) = &spectra.locate else {
                     return Err("spectra.locate：external_file 容器必须指定光谱文件的定位方式".into());
                 };
-                if locate.stem_glob.is_none() {
-                    return Err("spectra.locate.stem_glob：name_pattern 定位必须给出文件名主干的通配模式".into());
+                match locate.strategy {
+                    Strategy::NamePattern => {
+                        if locate.stem_glob.is_none() {
+                            return Err("spectra.locate.stem_glob：name_pattern 定位必须给出文件名主干的通配模式".into());
+                        }
+                    }
+                    Strategy::SameStem => {
+                        if locate.extensions.is_empty() {
+                            return Err("spectra.locate.extensions：same_stem 定位必须给出光谱文件的扩展名（否则和数据文件分不开）".into());
+                        }
+                    }
                 }
             }
         }
@@ -989,6 +1050,25 @@ mod tests {
     }
 
     #[test]
+    fn fields_must_match_the_locator() {
+        // by_header_text 下混写了列号
+        let mixed = "\"fields\": { \"locator\": \"by_header_text\", \"u\": \"V\", \"j\": 1, \"luminance\": 2, \"eqe\": 3 }";
+        let err = parse(&performance(&[ROW_BANDS_OK, mixed, NAME])).unwrap_err();
+        assert!(err.starts_with("performance.fields"), "{err}");
+        // 全写表头文字，但没有表头行可找
+        let by_header = "\"fields\": { \"locator\": \"by_header_text\", \"u\": \"V\", \"j\": \"J\", \"luminance\": \"L\", \"eqe\": \"E\" }";
+        let no_header = "\"performance\": { \"layout\": { \"type\": \"row_bands\", \"separator\": { \"type\": \"blank_line\" } }, \"header\": { \"size\": 0 }";
+        let err = parse(&format!("{no_header}, {by_header}, {NAME} }}")).unwrap_err();
+        assert!(err.starts_with("performance.header"), "{err}");
+        assert!(parse(&performance(&[ROW_BANDS_OK, by_header, NAME])).is_ok());
+        // same_stem 必须给出扩展名
+        let same_stem = "\"spectra\": { \"container\": { \"kind\": \"external_file\", \"reader\": { \"kind\": \"text\", \"delimiter\": \",\" } }, \"locate\": { \"strategy\": \"same_stem\" }, \"axis\": \"rows_voltage\", \"device_split\": { \"type\": \"single\" }, \"coordinate\": { \"axis_row\": 0 } }";
+        let err = parse(&format!("{}, {same_stem}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
+        assert!(err.starts_with("spectra.locate.extensions"), "{err}");
+        assert!(parse(&format!("{}, {same_stem}", performance(&[ROW_BANDS_OK, FIELDS, NAME])).replace("\"strategy\": \"same_stem\"", "\"strategy\": \"same_stem\", \"extensions\": [\"csv\"]")).is_ok());
+    }
+
+    #[test]
     fn builtin_configs_are_valid_and_resolve_variants() {
         let configs = crate::builtin::configs();
         assert!(configs.iter().all(|config| config.validate().is_ok()));
@@ -996,7 +1076,7 @@ mod tests {
         let infrared = columnbands.resolve(&grid(88)).unwrap();
         assert_eq!(infrared.device_kind, DeviceKind::Infrared);
         assert_eq!(infrared.performance.layout.band_width, Some(11));
-        assert_eq!((infrared.performance.fields.j, infrared.performance.fields.eqe), (7, 5));
+        assert_eq!((infrared.performance.fields.j.clone(), infrared.performance.fields.eqe.clone()), (FieldLoc::Index(7), FieldLoc::Index(5)));
         let visible = columnbands.resolve(&grid(320)).unwrap();
         assert_eq!(visible.device_kind, DeviceKind::Visible);
         assert_eq!(visible.performance.layout.band_width, Some(40));
