@@ -786,7 +786,7 @@ impl FormatConfig {
             return Err("performance.grid：layout = per_grid（每个网格一个器件）必须配 grid.select = all，反之亦然".into());
         }
         if per_grid && matches!(self.spectra.container, Container::SameFileGrids { .. }) {
-            return Err("spectra.container：layout = per_grid 时每个网格都是器件，光谱不能再取自这些网格；请改用 external_file".into());
+            return Err("spectra.container：layout = per_grid 时每个网格都是器件，光谱不能再取自这些网格；请改用 same_grid_region（各器件网格里各带一块）或 external_file".into());
         }
         if name.source == NameSource::Constant && (name.strip_prefix.is_some() || name.strip_chars.is_some()) {
             return Err("performance.device_name：source = constant 不取数据，用不到 strip_prefix / strip_chars".into());

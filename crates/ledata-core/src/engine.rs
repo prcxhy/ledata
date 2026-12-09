@@ -66,7 +66,15 @@ fn read_grids(reader: &FileReader, path: &Path) -> Result<Vec<Grid>, NotApplicab
     match reader {
         FileReader::Spreadsheet => {
             let mut workbook: Xlsx<_> = open_workbook(path).map_err(|_| ())?;
-            Ok(workbook.worksheets().into_iter().map(|(name, range)| { let mut grid = Grid::from(range); grid.name = Some(name); grid }).collect())
+            Ok(workbook
+                .worksheets()
+                .into_iter()
+                .map(|(name, range)| {
+                    let mut grid = Grid::from(range);
+                    grid.name = Some(name);
+                    grid
+                })
+                .collect())
         }
         // 文本读取器在后续阶段接入
         FileReader::Text { .. } => Err(()),
@@ -352,7 +360,6 @@ fn data_end(grid: &Grid, data_start: usize, rules: &DataRules) -> usize {
         .unwrap_or(grid.height())
 }
 
-/// 一行的文本，取不出文本的单元格记空串
 /// 一行的文本，取不出文本的单元格记空串
 fn row_texts(grid: &Grid, row: usize) -> Vec<String> {
     (0..grid.width()).map(|col| grid.cell(row, col).as_text().unwrap_or_default()).collect()

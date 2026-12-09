@@ -636,18 +636,27 @@ fn fields_located_by_header_text() {
     for i in 0..3 {
         side_by_side_mixed.push(record(1, i).into_iter().chain(record_shuffled(2, i)).collect());
     }
+    // 横向记录：把上面三种整体转置，表头成为最左一列
+    let shuffled_columns = transpose(&shuffled);
+    let per_block_columns = transpose(&per_block);
+    let side_by_side_columns = transpose(&side_by_side_mixed);
     let bands = serde_json::json!({ "type": "row_bands", "separator": { "type": "blank_line" } });
-    let cases: [(&str, Sheet, Json); 3] = [
-        ("shuffled", shuffled, bands.clone()),
-        ("per_block", per_block, bands),
-        ("side_by_side", side_by_side_mixed, serde_json::json!({ "type": "column_bands", "band_width": 5 })),
+    let side = serde_json::json!({ "type": "column_bands", "band_width": 5 });
+    let cases: [(&str, Sheet, Json, &str); 6] = [
+        ("shuffled", shuffled, bands.clone(), "along_rows"),
+        ("per_block", per_block, bands.clone(), "along_rows"),
+        ("side_by_side", side_by_side_mixed, side.clone(), "along_rows"),
+        ("shuffled_columns", shuffled_columns, bands.clone(), "along_columns"),
+        ("per_block_columns", per_block_columns, bands, "along_columns"),
+        ("side_by_side_columns", side_by_side_columns, side, "along_columns"),
     ];
-    for (name, sheet, layout) in &cases {
+    for (name, sheet, layout, axis) in &cases {
         let sub = dir.join(name);
         std::fs::create_dir_all(&sub).unwrap();
         let path = write_sheet(&sub, "c1", sheet);
         let mut config = by_header_config();
         config["performance"]["layout"] = layout.clone();
+        config["performance"]["record_axis"] = serde_json::json!(axis);
         let (chip, warning) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
         assert_eq!(warning, None, "{name}");
         assert_eq!(json(&chip), expected, "{name}");
