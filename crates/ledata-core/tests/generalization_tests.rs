@@ -396,3 +396,62 @@ fn column_group_mismatch_warns() {
     assert!(chip.devices[0].as_ref().unwrap().wavelength.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------- P2 布局 per_grid / whole_grid，P8 命名来源 own_grid_name / constant ----------
+
+/// 一个器件的数据表：首行是列名，其后每行一条记录（没有名称列，名称来自 sheet 名）
+fn plain_sheet(d: usize) -> Sheet {
+    let mut sheet = vec![[T("V"), T("J"), T("L"), T("E")].into_iter().map(Some).collect::<Vec<_>>()];
+    for i in 0..3 {
+        sheet.push(record(d, i).into_iter().skip(1).collect());
+    }
+    sheet
+}
+
+fn per_grid_config() -> Json {
+    let mut config = base_config();
+    config["performance"]["grid"] = serde_json::json!({ "select": "all" });
+    config["performance"]["layout"] = serde_json::json!({ "type": "per_grid" });
+    config["performance"]["fields"] = serde_json::json!({ "locator": "by_index", "u": 0, "j": 1, "luminance": 2, "eqe": 3 });
+    config["performance"]["device_name"] = serde_json::json!({ "source": "own_grid_name", "strip_chars": 4, "template": "S{text}@{chip}" });
+    config
+}
+
+#[test]
+fn one_device_per_grid() {
+    let dir = unique_temp_dir("p05_per_grid");
+    let expected = json(&expected_chip());
+    // 每个器件一个 sheet，sheet 名就是器件名；记录沿行、沿列两种存法结果相同
+    for (name, flip) in [("rows", false), ("columns", true)] {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let (first, second) = if flip { (transpose(&plain_sheet(1)), transpose(&plain_sheet(2))) } else { (plain_sheet(1), plain_sheet(2)) };
+        let path = write_workbook(&sub, "c1", &[("Site1", &first), ("Site2", &second)]);
+        let mut config = per_grid_config();
+        if flip {
+            config["performance"]["record_axis"] = serde_json::json!("along_columns");
+        }
+        let (chip, warning) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(warning, None, "{name}");
+        assert_eq!(json(&chip), expected, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn whole_grid_is_one_device() {
+    let dir = unique_temp_dir("p05_whole_grid");
+    let path = write_sheet(&dir, "c1", &plain_sheet(1));
+    let mut config = base_config();
+    config["performance"]["layout"] = serde_json::json!({ "type": "whole_grid" });
+    config["performance"]["fields"] = serde_json::json!({ "locator": "by_index", "u": 0, "j": 1, "luminance": 2, "eqe": 3 });
+    config["performance"]["device_name"] = serde_json::json!({ "source": "constant", "template": "S{tag}@{chip}" });
+    config["device_slots"] = serde_json::json!({ "count": "derive_blocks", "mapping": "order", "tags": "letters" });
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(chip.devices.len(), 1);
+    let mut expected = expected_chip().devices[0].take().unwrap();
+    expected.name = "SA@c1".into();
+    assert_eq!(json(chip.devices[0].as_ref().unwrap()), json(&expected));
+    std::fs::remove_dir_all(&dir).ok();
+}

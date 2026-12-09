@@ -80,6 +80,8 @@ pub enum ChipName {
 #[serde(tag = "select", rename_all = "snake_case")]
 pub enum GridSelect {
     ByIndex { index: usize },
+    /// 全部网格，每个网格一个器件（配合 layout = per_grid）
+    All,
 }
 
 impl Default for GridSelect {
@@ -91,8 +93,14 @@ impl Default for GridSelect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutKind {
+    /// 器件上下堆叠，用分隔行分开
     RowBands,
+    /// 器件左右并排，每个器件占固定宽度的列块
     ColumnBands,
+    /// 整张表的数据区就是一个器件
+    WholeGrid,
+    /// 每个网格（sheet、文本的一节）就是一个器件
+    PerGrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -184,6 +192,10 @@ pub enum NameSource {
     BlockFirstCell,
     /// 按器件顺序配对的光谱网格名；没有配对网格（该器件没有光谱）时改用 fallback
     PairedGridName,
+    /// 器件所在网格自己的名字（例如 sheet 名）
+    OwnGridName,
+    /// 不取数据，直接套模板（可用 {tag}、{chip}）
+    Constant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -699,6 +711,8 @@ impl FormatConfig {
                     return Err("performance.layout.separator：row_bands 布局必须指定块分隔方式".into());
                 }
             }
+            // 整表或每个网格就是一个器件，不需要分隔参数
+            LayoutKind::WholeGrid | LayoutKind::PerGrid => {}
         }
         let name = &perf.device_name;
         if name.strip_prefix.is_some() && name.strip_chars.is_some() {
@@ -706,6 +720,17 @@ impl FormatConfig {
         }
 
         let same_file = matches!(self.spectra.container, Container::SameFileGrids { .. });
+        // 每个网格一个器件：必须把全部网格都拿来解析，反之亦然
+        let per_grid = perf.layout.kind == LayoutKind::PerGrid;
+        if per_grid != (perf.grid == GridSelect::All) {
+            return Err("performance.grid：layout = per_grid（每个网格一个器件）必须配 grid.select = all，反之亦然".into());
+        }
+        if per_grid && matches!(self.spectra.container, Container::SameFileGrids { .. }) {
+            return Err("spectra.container：layout = per_grid 时每个网格都是器件，光谱不能再取自这些网格；请改用 external_file".into());
+        }
+        if name.source == NameSource::Constant && (name.strip_prefix.is_some() || name.strip_chars.is_some()) {
+            return Err("performance.device_name：source = constant 不取数据，用不到 strip_prefix / strip_chars".into());
+        }
         if name.source == NameSource::PairedGridName && !same_file {
             return Err("performance.device_name.source：paired_grid_name 需要 spectra.container 为 same_file_grids（名字取自同文件里与器件配对的光谱网格）".into());
         }
@@ -714,7 +739,7 @@ impl FormatConfig {
             let fallback = name.fallback.as_deref().ok_or("performance.device_name.fallback：source 为 paired_grid_name 时必须给出 fallback，例如 \"{tag}@{chip}\"")?;
             check_template("performance.device_name.fallback", fallback)?;
         } else if name.fallback.is_some() {
-            return Err("performance.device_name.fallback：只有 source = paired_grid_name 用得到 fallback；block_first_cell 拿不到文本说明表格不合该格式".into());
+            return Err("performance.device_name.fallback：只有 source = paired_grid_name 用得到 fallback；其他来源拿不到文本说明表格不合该格式".into());
         }
         check_template("performance.device_name.template", &name.template)?;
         if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
@@ -912,6 +937,25 @@ mod tests {
         // 两种轴向都可用
         assert!(parse(&full("\"axis\": \"rows_voltage\", \"device_split\": { \"type\": \"single\" }, \"coordinate\": { \"axis_row\": 0 } }")).is_ok());
         assert!(parse(&full("\"axis\": \"rows_wavelength\", \"device_split\": { \"type\": \"single\" }, \"coordinate\": { \"axis_column\": 0 } }")).is_ok());
+    }
+
+    #[test]
+    fn per_grid_and_whole_grid_rules() {
+        let per_grid = "\"performance\": { \"grid\": { \"select\": \"all\" }, \"layout\": { \"type\": \"per_grid\" }, \"fields\": { \"u\": 0, \"j\": 1, \"luminance\": 2, \"eqe\": 3 }, \"device_name\": { \"source\": \"own_grid_name\", \"template\": \"{text}\" } }";
+        assert!(parse(per_grid).is_ok());
+        // 每个网格一个器件，就必须解析全部网格
+        let by_index = per_grid.replace("\"select\": \"all\"", "\"select\": \"by_index\", \"index\": 0");
+        let err = parse(&by_index).unwrap_err();
+        assert!(err.starts_with("performance.grid"), "{err}");
+        // 光谱不能再取自这些网格
+        let spectra = ", \"spectra\": { \"container\": { \"kind\": \"same_file_grids\", \"from_index\": 1 }, \"axis\": \"rows_wavelength\", \"device_split\": { \"type\": \"per_grid\" }, \"coordinate\": { \"axis_column\": 0 } }";
+        let err = parse(&format!("{per_grid}{spectra}")).unwrap_err();
+        assert!(err.starts_with("spectra.container"), "{err}");
+        // constant 不取数据，用不到 strip
+        let constant = "\"performance\": { \"layout\": { \"type\": \"whole_grid\" }, \"fields\": { \"u\": 0, \"j\": 1, \"luminance\": 2, \"eqe\": 3 }, \"device_name\": { \"source\": \"constant\", \"strip_chars\": 1, \"template\": \"{tag}\" } }";
+        let err = parse(constant).unwrap_err();
+        assert!(err.starts_with("performance.device_name"), "{err}");
+        assert!(parse(&constant.replace(", \"strip_chars\": 1", "")).is_ok());
     }
 
     #[test]

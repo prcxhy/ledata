@@ -2,6 +2,7 @@
 //! 由入口层决定尝试下一份配置还是报"格式不受支持"。读取层之上的步骤只认 Grid。
 
 use std::fs;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +75,8 @@ fn read_grids(reader: &FileReader, path: &Path) -> Result<Vec<Grid>, NotApplicab
 
 /// 性能网格里的一个器件数据块
 struct Block {
+    /// 所在网格在 perf_grids 里的序号
+    grid: usize,
     first_row: usize,
     rows: usize,
     first_col: usize,
@@ -88,23 +91,33 @@ struct Draft {
 }
 
 fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, Option<String>), NotApplicable> {
-    let perf_grid = match &cfg.performance.grid {
-        GridSelect::ByIndex { index } => grids.get(*index).ok_or(())?,
+    // 格式识别与变体判断看第一个性能网格（原始方向）
+    let head = match &cfg.performance.grid {
+        GridSelect::ByIndex { index } => *index,
+        GridSelect::All => 0,
     };
-    cfg.matcher.check(perf_grid).map_err(|_| ())?;
-    let cfg = &cfg.resolve(perf_grid).map_err(|_| ())?;
+    let head = grids.get(head).ok_or(())?;
+    cfg.matcher.check(head).map_err(|_| ())?;
+    let cfg = &cfg.resolve(head).map_err(|_| ())?;
     let chip_name = chip_name(&cfg.chip_name, &ctx.stem)?;
     let is_vis = cfg.device_kind == DeviceKind::Visible;
     let perf = &cfg.performance;
-    // 横向记录（along_columns）：先做逻辑转置，之后的所有步骤都按"记录沿行"处理，只认转置后的网格。
-    // 格式识别与变体判断用的是转置前的原始网格
-    let flipped = (perf.record_axis == RecordAxis::AlongColumns).then(|| perf_grid.transposed());
-    let perf_grid = flipped.as_ref().unwrap_or(perf_grid);
+
+    // 参与性能解析的网格：默认只有选中的那一个，layout = per_grid 时是全部网格。
+    // 横向记录（along_columns）的先做逻辑转置，之后的所有步骤都按"记录沿行"处理，只认转置后的网格
+    let along_columns = perf.record_axis == RecordAxis::AlongColumns;
+    let perf_grids: Vec<Cow<'_, Grid>> = match (&perf.grid, perf.layout.kind) {
+        (GridSelect::All, _) | (_, LayoutKind::PerGrid) => grids.iter().map(|grid| oriented(grid, along_columns)).collect(),
+        (GridSelect::ByIndex { index }, _) => vec![oriented(grids.get(*index).ok_or(())?, along_columns)],
+    };
 
     // 数据区从表头之后开始
     let data_start = perf.header.offset.checked_add(perf.header.size).ok_or(())?;
-    let n_rows = perf_grid.height().checked_sub(data_start).ok_or(())?;
-    let blocks = layout_blocks(perf_grid, data_start, n_rows, &perf.layout)?;
+    let mut blocks = Vec::new();
+    for (index, grid) in perf_grids.iter().enumerate() {
+        let n_rows = grid.height().checked_sub(data_start).ok_or(())?;
+        blocks.extend(layout_blocks(grid, index, data_start, n_rows, &perf.layout)?);
+    }
     let spectra = Spectra::open(&cfg.spectra, grids, ctx, &chip_name)?;
     // 与器件按序配对的光谱网格（同文件容器）；其他容器没有
     let paired_grids: &[&Grid] = match &spectra {
@@ -122,23 +135,28 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
         })
     };
     let name_spec = &perf.device_name;
-    // 名字来源：块首格，或与器件配对的光谱网格名。
+    // 名字来源：块首格、器件所在网格的名字、与器件配对的光谱网格名，或不取数据直接套模板。
     // 来源格为空、或不够要去掉的字符数，都算不适用（对照表 D5、D6）；
     // 没有配对的光谱网格则是"这个器件没有光谱"，属正常情况，改用 fallback 模板（按槽位标签命名）
     let named = |index: usize, block: &Block| -> Result<(String, Option<usize>), NotApplicable> {
         let tag = cfg.device_slots.tags.render(index);
         let raw = match name_spec.source {
-            NameSource::BlockFirstCell => Some(perf_grid.cell(block.first_row, block.first_col).as_text().ok_or(())?),
+            NameSource::BlockFirstCell => Some(perf_grids[block.grid].cell(block.first_row, block.first_col).as_text().ok_or(())?),
+            // 器件所在网格的名字（例如 sheet 名）
+            NameSource::OwnGridName => Some(perf_grids[block.grid].name.clone().ok_or(())?),
             NameSource::PairedGridName => match paired_grids.get(index) {
                 Some(grid) => Some(grid.name.clone().ok_or(())?),
                 None => None,
             },
+            // 不取数据，直接套模板
+            NameSource::Constant => None,
         };
         let Some(raw) = raw else {
-            // 没有来源文本，编号只能按顺序给
+            // 没有来源文本，编号只能按顺序给；模板用 constant 的 template 或 fallback
             let site = matches!(perf.site_number, SiteNumber::Order).then_some(index);
-            let fallback = name_spec.fallback.as_deref().ok_or(())?;
-            return Ok((ops::render_name(fallback, "", &tag, &chip_name), site));
+            let own = (name_spec.source == NameSource::Constant).then_some(name_spec.template.as_str());
+            let template = own.or(name_spec.fallback.as_deref()).ok_or(())?;
+            return Ok((ops::render_name(template, "", &tag, &chip_name), site));
         };
         let text = ops::strip_name(&raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars).ok_or(())?;
         let site = site_of(text, index)?;
@@ -150,7 +168,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     for (index, block) in blocks.iter().enumerate() {
         let (name, site) = named(index, block)?;
         let mut device = DeviceData::new(&name, is_vis, block.rows, spc_length);
-        read_performance(perf_grid, block, perf, &mut device)?;
+        read_performance(&perf_grids, block, perf, &mut device)?;
         drafts.push(Draft { device, site, has_spectra: false });
     }
     // 一个器件都没有：表格不合该格式
@@ -249,25 +267,36 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     Ok((Chip { name: chip_name, devices }, warning))
 }
 
-fn layout_blocks(grid: &Grid, data_start: usize, n_rows: usize, layout: &Layout) -> Result<Vec<Block>, NotApplicable> {
+/// 横向记录的网格转成"记录沿行"；其余原样借用
+fn oriented(grid: &Grid, along_columns: bool) -> Cow<'_, Grid> {
+    if along_columns {
+        Cow::Owned(grid.transposed())
+    } else {
+        Cow::Borrowed(grid)
+    }
+}
+
+/// 一个网格切出的器件数据块
+fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, n_rows: usize, layout: &Layout) -> Result<Vec<Block>, NotApplicable> {
+    let block = |first_row, rows, first_col| Block { grid: grid_index, first_row, rows, first_col };
     Ok(match layout.kind {
+        // 整张表的数据区就是一个器件；per_grid 时调用方会对每个网格各调一次，效果相同
+        LayoutKind::WholeGrid | LayoutKind::PerGrid => vec![block(data_start, n_rows, 0)],
         LayoutKind::ColumnBands => {
             let band_width = layout.band_width.filter(|w| *w > 0).ok_or(())?;
             // 只取完整落在网格内的列块
-            (0..grid.width() / band_width).map(|i| Block { first_row: data_start, rows: n_rows, first_col: i * band_width }).collect()
+            (0..grid.width() / band_width).map(|i| block(data_start, n_rows, i * band_width)).collect()
         }
         LayoutKind::RowBands => {
             let separator = layout.separator.as_ref().ok_or(())?;
             let SeparatorKind::BlankLine = separator.kind;
-            ops::row_bands(grid, data_start, separator.trim)
-                .into_iter()
-                .map(|(from, to)| Block { first_row: from, rows: to - from, first_col: 0 })
-                .collect()
+            ops::row_bands(grid, data_start, separator.trim).into_iter().map(|(from, to)| block(from, to - from, 0)).collect()
         }
     })
 }
 
-fn read_performance(grid: &Grid, block: &Block, perf: &PerformanceSpec, device: &mut DeviceData) -> Result<(), NotApplicable> {
+fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &PerformanceSpec, device: &mut DeviceData) -> Result<(), NotApplicable> {
+    let grid = &grids[block.grid];
     let fields = &perf.fields;
     let Locator::ByIndex = fields.locator;
     // 配置声明的字段必须落在网格内（旧实现在这里越界崩溃）
