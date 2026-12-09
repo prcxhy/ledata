@@ -4,7 +4,7 @@ use calamine::{Data, DataType, Range};
 
 /// 单元格。电子表格单元格保留 calamine 的原值，"是不是数值""是不是文本"沿用 calamine 自己的判定；
 /// 文本单元格在读取时已经判定过，非数字即记为 Text。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Cell {
     #[default]
     Empty,
@@ -61,6 +61,17 @@ impl Grid {
         static EMPTY: Cell = Cell::Empty;
         self.rows.get(row).and_then(|r| r.get(col)).unwrap_or(&EMPTY)
     }
+
+    /// 逻辑转置：行列互换，名字保留。`record_axis: along_columns` 的表格先转置，之后按"记录沿行"处理
+    pub fn transposed(&self) -> Grid {
+        let mut rows = vec![Vec::with_capacity(self.height()); self.width()];
+        for row in &self.rows {
+            for (col, cell) in row.iter().enumerate() {
+                rows[col].push(cell.clone());
+            }
+        }
+        Grid { name: self.name.clone(), rows }
+    }
 }
 
 impl From<Range<Data>> for Grid {
@@ -100,5 +111,24 @@ mod tests {
         assert_eq!((grid.height(), grid.width()), (1, 1));
         assert!(grid.cell(0, 5).is_empty());
         assert!(grid.cell(9, 0).is_empty());
+    }
+
+    #[test]
+    fn transpose_swaps_axes_and_keeps_name() {
+        let text = |s: &str| Cell::Text(s.to_string());
+        let grid = Grid {
+            name: Some("S".into()),
+            rows: vec![vec![text("a"), text("b"), text("c")], vec![Cell::Num(1.0), Cell::Num(2.0), text("")]],
+        };
+        let flipped = grid.transposed();
+        assert_eq!(flipped.name.as_deref(), Some("S"));
+        assert_eq!((flipped.height(), flipped.width()), (3, 2));
+        assert_eq!(flipped.cell(2, 0).as_text().as_deref(), Some("c"));
+        assert_eq!(flipped.cell(2, 1).as_f64(), None);
+        assert_eq!(flipped.cell(0, 1).as_f64(), Some(1.0));
+        // 转置两次回到原样
+        assert_eq!(flipped.transposed().rows, grid.rows);
+        // 空网格
+        assert_eq!(Grid::default().transposed().rows, Vec::<Vec<Cell>>::new());
     }
 }

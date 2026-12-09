@@ -123,8 +123,11 @@ pub struct Layout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordAxis {
+    /// 一条记录占一行
     #[default]
     AlongRows,
+    /// 一条记录占一列：引擎先做逻辑转置，其余配置都按转置后的网格来写
+    AlongColumns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -155,6 +158,7 @@ pub enum Locator {
 }
 
 /// 四个字段的列号。`by_index` 定位时，行块布局用网格内的绝对列号，列块布局用块内偏移。
+/// `record_axis: along_columns` 时是转置后的列号，也就是原表的行号。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fields {

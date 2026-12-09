@@ -95,6 +95,10 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let chip_name = chip_name(&cfg.chip_name, &ctx.stem)?;
     let is_vis = cfg.device_kind == DeviceKind::Visible;
     let perf = &cfg.performance;
+    // 横向记录（along_columns）：先做逻辑转置，之后的所有步骤都按"记录沿行"处理，只认转置后的网格。
+    // 格式识别与变体判断用的是转置前的原始网格
+    let flipped = (perf.record_axis == RecordAxis::AlongColumns).then(|| perf_grid.transposed());
+    let perf_grid = flipped.as_ref().unwrap_or(perf_grid);
 
     // 数据区从表头之后开始
     let data_start = perf.header.offset.checked_add(perf.header.size).ok_or(())?;
@@ -123,7 +127,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let named = |index: usize, block: &Block| -> Result<(String, Option<usize>), NotApplicable> {
         let tag = cfg.device_slots.tags.render(index);
         let raw = match name_spec.source {
-            NameSource::BlockFirstCell => Some(perf_grid.cell(block.first_row, 0).as_text().ok_or(())?),
+            NameSource::BlockFirstCell => Some(perf_grid.cell(block.first_row, block.first_col).as_text().ok_or(())?),
             NameSource::PairedGridName => match paired_grids.get(index) {
                 Some(grid) => Some(grid.name.clone().ok_or(())?),
                 None => None,
