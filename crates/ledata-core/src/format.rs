@@ -221,6 +221,19 @@ pub enum SiteNumber {
     Unspecified,
 }
 
+/// 数据区的终止与跳过规则，都是可选项。
+/// 性能与光谱上下同表、每个器件块上方重复表头、表尾有统计行这类表格会用到
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DataRules {
+    /// 某一行出现这些文本之一（任意列，忽略大小写与首尾空白）→ 数据区到这一行为止
+    pub stop_keywords: Vec<String>,
+    /// 块内首格不是数值的行起，不算数据。适用于首格本身就是数据的表
+    pub stop_at_non_numeric_first_cell: bool,
+    /// 与表头行相同的行不算数据
+    pub skip_repeated_header: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PerformanceSpec {
     #[serde(default)]
@@ -230,6 +243,8 @@ pub struct PerformanceSpec {
     pub record_axis: RecordAxis,
     #[serde(default)]
     pub header: Header,
+    #[serde(default)]
+    pub data: DataRules,
     pub fields: Fields,
     #[serde(default)]
     pub transforms: Vec<Transform>,
@@ -247,6 +262,14 @@ pub enum Container {
     None,
     /// 同文件的其他网格，从 `from_index` 起
     SameFileGrids { from_index: usize },
+    /// 与性能同在一张网格里，占从 (start_row, start_column) 起的右下角区域。
+    /// 坐标按记录沿行的方向计（along_columns 时是转置后的坐标）
+    SameGridRegion {
+        #[serde(default)]
+        start_row: usize,
+        #[serde(default)]
+        start_column: usize,
+    },
     ExternalFile { reader: FileReader },
 }
 
@@ -750,6 +773,13 @@ impl FormatConfig {
         match &spectra.container {
             Container::None => {}
             Container::SameFileGrids { .. } => {}
+            Container::SameGridRegion { .. } => {
+                // 每个网格一个器件时，各器件的光谱在各自网格的区域里
+                let per_grid_layout = self.performance.layout.kind == LayoutKind::PerGrid;
+                if (spectra.device_split.kind == DeviceSplitKind::PerGrid) != per_grid_layout {
+                    return Err("spectra.device_split：same_grid_region 容器——layout = per_grid（每个网格一个器件）时用 per_grid；否则整张区域装着全部器件，用 per_row_group、per_column_group 或 single".into());
+                }
+            }
             Container::ExternalFile { reader } => {
                 let FileReader::Text { delimiter, encoding } = reader else {
                     return Err("spectra.container.reader：external_file 容器当前只支持文本文件（kind = text）".into());
@@ -794,8 +824,8 @@ impl FormatConfig {
             if grouped && spectra.device_split.group_size.is_none() {
                 return Err("spectra.device_split.group_size：per_row_group / per_column_group 必须给出每个器件的点数（voltage_points 或数字）".into());
             }
-            if kind == DeviceSplitKind::PerGrid && !matches!(spectra.container, Container::SameFileGrids { .. }) {
-                return Err("spectra.device_split：per_grid 只用于 same_file_grids（每个光谱网格一个器件）；独立文件请用 per_row_group、per_column_group 或 single".into());
+            if kind == DeviceSplitKind::PerGrid && !matches!(spectra.container, Container::SameFileGrids { .. } | Container::SameGridRegion { .. }) {
+                return Err("spectra.device_split：per_grid 只用于 same_file_grids（每个光谱网格一个器件）或同表区域；独立文件请用 per_row_group、per_column_group 或 single".into());
             }
         }
         if let Some(window) = spectra.window {

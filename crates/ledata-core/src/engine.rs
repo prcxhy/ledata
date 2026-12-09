@@ -77,8 +77,8 @@ fn read_grids(reader: &FileReader, path: &Path) -> Result<Vec<Grid>, NotApplicab
 struct Block {
     /// 所在网格在 perf_grids 里的序号
     grid: usize,
-    first_row: usize,
-    rows: usize,
+    /// 块内的数据行号
+    rows: Vec<usize>,
     first_col: usize,
 }
 
@@ -111,20 +111,25 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
         (GridSelect::ByIndex { index }, _) => vec![oriented(grids.get(*index).ok_or(())?, along_columns)],
     };
 
-    // 数据区从表头之后开始
+    // 数据区从表头之后开始；最后一个表头行用来识别"重复的表头行"
     let data_start = perf.header.offset.checked_add(perf.header.size).ok_or(())?;
+    let header_last = (perf.header.size > 0).then_some(data_start - 1);
     let mut blocks = Vec::new();
     for (index, grid) in perf_grids.iter().enumerate() {
-        let n_rows = grid.height().checked_sub(data_start).ok_or(())?;
-        blocks.extend(layout_blocks(grid, index, data_start, n_rows, &perf.layout)?);
+        grid.height().checked_sub(data_start).ok_or(())?;
+        blocks.extend(layout_blocks(grid, index, data_start, header_last, perf)?);
     }
-    let spectra = Spectra::open(&cfg.spectra, grids, ctx, &chip_name)?;
-    // 与器件按序配对的光谱网格（同文件容器）；其他容器没有
-    let paired_grids: &[&Grid] = match &spectra {
-        Spectra::PerGrid { grids, .. } => grids,
-        _ => &[],
+    let spectra = Spectra::open(&cfg.spectra, grids, &perf_grids, ctx, &chip_name)?;
+    // 与器件按序配对的光谱网格（同文件容器）：器件名可能取自它们；其他容器没有
+    let paired_grids: Vec<&Grid> = match (&cfg.spectra.container, cfg.spectra.device_split.kind) {
+        (Container::SameFileGrids { from_index }, DeviceSplitKind::PerGrid) => grids.iter().skip(*from_index).collect(),
+        _ => Vec::new(),
     };
-    let spc_length = spectra_rows(paired_grids, cfg.spectra.coordinate.data_start_row);
+    // 每个器件一张表时各表统一的行数（行 = 波长点时作为波长行数）
+    let spc_length = match &spectra {
+        Spectra::PerGrid { rows, .. } => *rows,
+        _ => 0,
+    };
 
     // 槽位号：取编号字符减 1，或按出现顺序
     let site_of = |text: &str, order: usize| -> Result<Option<usize>, NotApplicable> {
@@ -141,7 +146,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let named = |index: usize, block: &Block| -> Result<(String, Option<usize>), NotApplicable> {
         let tag = cfg.device_slots.tags.render(index);
         let raw = match name_spec.source {
-            NameSource::BlockFirstCell => Some(perf_grids[block.grid].cell(block.first_row, block.first_col).as_text().ok_or(())?),
+            NameSource::BlockFirstCell => Some(perf_grids[block.grid].cell(block.rows[0], block.first_col).as_text().ok_or(())?),
             // 器件所在网格的名字（例如 sheet 名）
             NameSource::OwnGridName => Some(perf_grids[block.grid].name.clone().ok_or(())?),
             NameSource::PairedGridName => match paired_grids.get(index) {
@@ -167,7 +172,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     let mut drafts: Vec<Draft> = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let (name, site) = named(index, block)?;
-        let mut device = DeviceData::new(&name, is_vis, block.rows, spc_length);
+        let mut device = DeviceData::new(&name, is_vis, block.rows.len(), spc_length);
         read_performance(&perf_grids, block, perf, &mut device)?;
         drafts.push(Draft { device, site, has_spectra: false });
     }
@@ -180,19 +185,18 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<(Chip, O
     match &spectra {
         Spectra::None => {}
         // 每个器件一张表：与器件按序配对的光谱网格
-        Spectra::PerGrid { grids, spec } => {
+        Spectra::PerGrid { tables, rows: spc_length, spec } => {
             for (i, draft) in drafts.iter_mut().enumerate() {
-                // 没有与该器件配对的光谱网格：光谱留空，性能数据照常返回
-                let Some(grid) = grids.get(i) else { continue };
-                draft.has_spectra = grid.height() > spec.coordinate.data_start_row;
-                let rows = grid_numbers(grid);
+                // 这个器件没有配对的光谱表：光谱留空，性能数据照常返回
+                let Some(rows) = tables.get(i).and_then(Option::as_ref) else { continue };
+                draft.has_spectra = rows.len() > spec.coordinate.data_start_row;
                 let points = draft.device.u.len();
-                let cols = own_columns(spec, grid.width(), points);
+                let cols = own_columns(spec, rows.first().map_or(0, Vec::len), points);
                 let (wavelength, values) = match spec.axis {
-                    // 行数以首个非空光谱网格为准（对照表 D8）：矮的补 0，高的截断
-                    Axis::RowsWavelength => extract(spec, &rows, spec.coordinate.data_start_row..rows.len(), cols, spc_length),
+                    // 行数以首个非空表为准（对照表 D8）：矮的补 0，高的截断
+                    Axis::RowsWavelength => extract(spec, rows, spec.coordinate.data_start_row..rows.len(), cols, *spc_length),
                     // 行是电压点，与器件的电压点一一对应
-                    Axis::RowsVoltage => extract(spec, &rows, spec.coordinate.data_start_row..rows.len(), cols, points),
+                    Axis::RowsVoltage => extract(spec, rows, spec.coordinate.data_start_row..rows.len(), cols, points),
                 };
                 store(draft, spec, wavelength, values);
             }
@@ -277,22 +281,60 @@ fn oriented(grid: &Grid, along_columns: bool) -> Cow<'_, Grid> {
 }
 
 /// 一个网格切出的器件数据块
-fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, n_rows: usize, layout: &Layout) -> Result<Vec<Block>, NotApplicable> {
-    let block = |first_row, rows, first_col| Block { grid: grid_index, first_row, rows, first_col };
-    Ok(match layout.kind {
+/// 一个网格切出的器件数据块。按数据区规则裁过：终止行之后、重复的表头行、首格不是数值的行都不算数据
+fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, header_last: Option<usize>, perf: &PerformanceSpec) -> Result<Vec<Block>, NotApplicable> {
+    let (layout, rules) = (&perf.layout, &perf.data);
+    let data_end = data_end(grid, data_start, rules);
+    // 与最后一个表头行相同的行不算数据
+    let header = header_last.map(|row| row_texts(grid, row));
+    let is_skipped = |row: usize| rules.skip_repeated_header && header.as_ref().is_some_and(|texts| texts == &row_texts(grid, row));
+    // 块内首格不是数值的行起不算数据
+    let cut = |first_col: usize, mut rows: Vec<usize>| {
+        if rules.stop_at_non_numeric_first_cell {
+            let cut = rows.iter().position(|&row| grid.cell(row, first_col).as_f64().is_none()).unwrap_or(rows.len());
+            rows.truncate(cut);
+        }
+        rows
+    };
+    let rows: Vec<usize> = (data_start..data_end).filter(|&row| !is_skipped(row)).collect();
+    let block = |rows: Vec<usize>, first_col| Block { grid: grid_index, rows, first_col };
+    let mut blocks = match layout.kind {
         // 整张表的数据区就是一个器件；per_grid 时调用方会对每个网格各调一次，效果相同
-        LayoutKind::WholeGrid | LayoutKind::PerGrid => vec![block(data_start, n_rows, 0)],
+        LayoutKind::WholeGrid | LayoutKind::PerGrid => vec![block(cut(0, rows), 0)],
         LayoutKind::ColumnBands => {
             let band_width = layout.band_width.filter(|w| *w > 0).ok_or(())?;
             // 只取完整落在网格内的列块
-            (0..grid.width() / band_width).map(|i| block(data_start, n_rows, i * band_width)).collect()
+            (0..grid.width() / band_width).map(|i| block(cut(i * band_width, rows.clone()), i * band_width)).collect()
         }
         LayoutKind::RowBands => {
             let separator = layout.separator.as_ref().ok_or(())?;
             let SeparatorKind::BlankLine = separator.kind;
-            ops::row_bands(grid, data_start, separator.trim).into_iter().map(|(from, to)| block(from, to - from, 0)).collect()
+            let trim = separator.trim;
+            ops::row_bands(grid, data_start, data_end, |row| is_skipped(row) || ops::blank_first_cell(grid, row, trim))
+                .into_iter()
+                .map(|(from, to)| block(cut(0, (from..to).filter(|&row| !is_skipped(row)).collect()), 0))
+                .collect()
         }
-    })
+    };
+    // 被规则裁空的块不是器件
+    blocks.retain(|block| !block.rows.is_empty());
+    Ok(blocks)
+}
+
+/// 数据区到哪一行为止（不含）：遇到含关键字的行即止，否则到表尾
+fn data_end(grid: &Grid, data_start: usize, rules: &DataRules) -> usize {
+    if rules.stop_keywords.is_empty() {
+        return grid.height();
+    }
+    let keyword = |text: &str| rules.stop_keywords.iter().any(|k| k.trim().eq_ignore_ascii_case(text.trim()));
+    (data_start..grid.height())
+        .find(|&row| (0..grid.width()).any(|col| grid.cell(row, col).as_text().is_some_and(|text| keyword(&text))))
+        .unwrap_or(grid.height())
+}
+
+/// 一行的文本，取不出文本的单元格记空串
+fn row_texts(grid: &Grid, row: usize) -> Vec<String> {
+    (0..grid.width()).map(|col| grid.cell(row, col).as_text().unwrap_or_default()).collect()
 }
 
 fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &PerformanceSpec, device: &mut DeviceData) -> Result<(), NotApplicable> {
@@ -304,7 +346,7 @@ fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &Performan
     if needed >= grid.width() {
         return Err(());
     }
-    for (index, row) in (block.first_row..block.first_row + block.rows).enumerate() {
+    for (index, &row) in block.rows.iter().enumerate() {
         let value = |col: usize| grid.cell(row, block.first_col + col).as_f64().unwrap_or(0.0);
         let (u, mut j, mut luminance, mut eqe) = (value(fields.u), value(fields.j), value(fields.luminance), value(fields.eqe));
         for transform in &perf.transforms {
@@ -345,22 +387,32 @@ type Table = Vec<Vec<f64>>;
 /// 已定位的光谱来源
 enum Spectra<'a> {
     None,
-    /// 每个器件一张表：同文件里与器件按序配对的光谱网格
-    PerGrid { grids: Vec<&'a Grid>, spec: &'a SpectraSpec },
+    /// 每个器件一张表（与器件按序配对）。`rows` 是各表统一的数据行数，以首个非空表为准
+    PerGrid { tables: Vec<Option<Table>>, rows: usize, spec: &'a SpectraSpec },
     /// 全部器件共一张表：独立文件，或同一张网格里的一个区域。
     /// table 为 None 表示整份光谱不可用，这时 warning 一定有值
     OneTable { table: Option<Table>, warning: Option<String>, spec: &'a SpectraSpec },
 }
 
 impl<'a> Spectra<'a> {
-    fn open(spec: &'a SpectraSpec, grids: &'a [Grid], ctx: &FileContext, chip_name: &str) -> Result<Self, NotApplicable> {
+    fn open(spec: &'a SpectraSpec, grids: &'a [Grid], perf_grids: &[Cow<'_, Grid>], ctx: &FileContext, chip_name: &str) -> Result<Self, NotApplicable> {
+        let data_start_row = spec.coordinate.data_start_row;
+        // 各器件各一张表；不按网格分时，第一张表装全部器件
+        let split = |tables: Vec<Option<Table>>| {
+            let rows = uniform_rows(&tables, data_start_row);
+            if spec.device_split.kind == DeviceSplitKind::PerGrid {
+                Spectra::PerGrid { tables, rows, spec }
+            } else {
+                Spectra::OneTable { table: tables.into_iter().next().flatten(), warning: None, spec }
+            }
+        };
         Ok(match &spec.container {
             Container::None => Spectra::None,
-            Container::SameFileGrids { from_index } => match spec.device_split.kind {
-                DeviceSplitKind::PerGrid => Spectra::PerGrid { grids: grids.iter().skip(*from_index).collect(), spec },
-                // 一张网格装全部器件
-                _ => Spectra::OneTable { table: Some(grid_numbers(grids.get(*from_index).ok_or(())?)), warning: None, spec },
-            },
+            Container::SameFileGrids { from_index } => split(grids.iter().skip(*from_index).map(|grid| Some(grid_numbers(grid))).collect()),
+            // 光谱与性能同在一张网格里，占右下角的一个区域
+            Container::SameGridRegion { start_row, start_column } => {
+                split(perf_grids.iter().map(|grid| Some(region_numbers(grid, *start_row, *start_column))).collect())
+            }
             Container::ExternalFile { reader } => {
                 let Located { table, warning } = open_external(spec, reader, ctx, chip_name)?;
                 Spectra::OneTable { table, warning, spec }
@@ -374,9 +426,19 @@ fn grid_numbers(grid: &Grid) -> Vec<Vec<f64>> {
     (0..grid.height()).map(|row| (0..grid.width()).map(|col| grid.cell(row, col).as_f64().unwrap_or(0.0)).collect()).collect()
 }
 
-/// 光谱表的数据行数：以首个非空光谱网格为准（行数减去数据起始行）；一个都没有则为 0，即光谱缺失
-fn spectra_rows(grids: &[&Grid], data_start_row: usize) -> usize {
-    grids.iter().find(|grid| grid.height() > 0).map_or(0, |grid| grid.height().saturating_sub(data_start_row))
+/// 光谱表的数据行数：以首个非空光谱网格为准/// 各表统一的数据行数：以首个非空表为准（行数减去数据起始行）；一个都没有则为 0，即光谱缺失
+fn uniform_rows(tables: &[Option<Table>], data_start_row: usize) -> usize {
+    tables.iter().flatten().find(|table| !table.is_empty()).map_or(0, |table| table.len().saturating_sub(data_start_row))
+}
+
+/// 网格里从 (start_row, start_column) 起的右下角区域，转成数值表。
+/// 区域末尾整行、整列都为空的不算在内（性能数据通常比光谱区域长）
+fn region_numbers(grid: &Grid, start_row: usize, start_column: usize) -> Table {
+    let blank = |row: usize, col: usize| grid.cell(row, col).is_empty();
+    let last_row = (start_row..grid.height()).rev().find(|&row| (start_column..grid.width()).any(|col| !blank(row, col)));
+    let last_column = (start_column..grid.width()).rev().find(|&col| (start_row..grid.height()).any(|row| !blank(row, col)));
+    let (Some(last_row), Some(last_column)) = (last_row, last_column) else { return Vec::new() };
+    (start_row..=last_row).map(|row| (start_column..=last_column).map(|col| grid.cell(row, col).as_f64().unwrap_or(0.0)).collect()).collect()
 }
 
 /// 一个器件占的列范围：rows_voltage 时是全部波长列；rows_wavelength 时是它的电压点列

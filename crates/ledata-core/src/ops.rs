@@ -28,19 +28,23 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// 行块切分：首格为空的行是分隔行，其余连续行构成一个块。返回 [起, 止) 行区间。
-/// `trim` 为真时，只含空白的文本格也算分隔行。
-pub fn row_bands(grid: &Grid, start: usize, trim: bool) -> Vec<(usize, usize)> {
-    let is_separator = |row: usize| match grid.cell(row, 0) {
+/// 行块切分：首格为空的行是分隔行/// 首格为空的行是分隔行；`trim` 为真时，只含空白的文本格也算
+pub fn blank_first_cell(grid: &Grid, row: usize, trim: bool) -> bool {
+    match grid.cell(row, 0) {
         Cell::Empty => true,
         Cell::Text(s) => trim && s.trim().is_empty(),
         Cell::Sheet(Data::Empty) => true,
         Cell::Sheet(Data::String(s)) => trim && s.trim().is_empty(),
         _ => false,
-    };
+    }
+}
+
+/// 行块切分：`is_separator` 为真的行是分隔行，其余连续行构成一个块。返回 [起, 止) 行区间，只看 [start, end)。
+pub fn row_bands(grid: &Grid, start: usize, end: usize, is_separator: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let end = end.min(grid.height());
     let mut bands = Vec::new();
     let mut open: Option<usize> = None;
-    for row in start..grid.height() {
+    for row in start..end {
         if is_separator(row) {
             if let Some(from) = open.take() {
                 bands.push((from, row));
@@ -50,7 +54,7 @@ pub fn row_bands(grid: &Grid, start: usize, trim: bool) -> Vec<(usize, usize)> {
         }
     }
     if let Some(from) = open {
-        bands.push((from, grid.height()));
+        bands.push((from, end));
     }
     bands
 }
@@ -163,13 +167,19 @@ mod tests {
             name: None,
             rows: vec![row(Some("Site")), row(Some("Site1")), row(Some("Site1")), row(None), row(Some("Site2")), row(Some("Site2")), row(None)],
         };
-        assert_eq!(row_bands(&grid, 1, false), vec![(1, 3), (4, 6)]);
+        // 只按"首格为空"分隔
+        let blank = |grid: &Grid, start: usize, trim: bool| row_bands(grid, start, grid.height(), |row| blank_first_cell(grid, row, trim));
+        assert_eq!(blank(&grid, 1, false), vec![(1, 3), (4, 6)]);
         // 表头之上（start = 0）时表头自成一个块
-        assert_eq!(row_bands(&grid, 0, false), vec![(0, 3), (4, 6)]);
+        assert_eq!(blank(&grid, 0, false), vec![(0, 3), (4, 6)]);
         // 不修剪空白时，只含空格的文本格不算分隔行
         let spaced = Grid { name: None, rows: vec![row(Some("Site")), row(Some(" ")), row(Some("Site1"))] };
-        assert_eq!(row_bands(&spaced, 1, false), vec![(1, 3)]);
-        assert_eq!(row_bands(&spaced, 1, true), vec![(2, 3)]);
+        assert_eq!(blank(&spaced, 1, false), vec![(1, 3)]);
+        assert_eq!(blank(&spaced, 1, true), vec![(2, 3)]);
+        // 只看 [start, end) 范围：范围之后的行不参与
+        assert_eq!(row_bands(&grid, 1, 4, |row| blank_first_cell(&grid, row, false)), vec![(1, 3)]);
+        // 可以追加别的分隔行（例如与表头相同的行）
+        assert_eq!(row_bands(&grid, 1, grid.height(), |row| blank_first_cell(&grid, row, false) || row == 2), vec![(1, 2), (4, 6)]);
     }
 
     #[test]

@@ -286,13 +286,20 @@ fn wavelength_csv(devices: usize) -> String {
     text + "\n"
 }
 
+/// 两个器件的光谱、性能都与基准一致：光谱按 intensity 规则，性能按 stacked() 的数据
 fn assert_spectra(chip: &Chip) {
-    let first = chip.devices[0].as_ref().unwrap();
-    let second = chip.devices[1].as_ref().unwrap();
-    assert_eq!(first.wavelength.to_vec(), WAVELENGTH);
-    assert_eq!(second.wavelength.to_vec(), WAVELENGTH);
-    assert_eq!(first.spectra, spectra_of(0));
-    assert_eq!(second.spectra, spectra_of(1));
+    let expected = expected_chip();
+    for slot in [0, 1] {
+        let device = chip.devices[slot].as_ref().unwrap();
+        let base = expected.devices[slot].as_ref().unwrap();
+        assert_eq!(
+            (&device.name, &device.u, &device.j, &device.luminance, &device.eqe),
+            (&base.name, &base.u, &base.j, &base.luminance, &base.eqe),
+            "槽位 {slot} 的性能数据"
+        );
+        assert_eq!(device.wavelength.to_vec(), WAVELENGTH);
+        assert_eq!(device.spectra, spectra_of(slot), "槽位 {slot} 的光谱");
+    }
 }
 
 #[test]
@@ -453,5 +460,130 @@ fn whole_grid_is_one_device() {
     let mut expected = expected_chip().devices[0].take().unwrap();
     expected.name = "SA@c1".into();
     assert_eq!(json(chip.devices[0].as_ref().unwrap()), json(&expected));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- S1 光谱与性能同表：same_grid_region ----------
+
+fn region_config(start_row: usize, start_column: usize) -> Json {
+    let mut config = base_config();
+    config["spectra"] = serde_json::json!({
+        "container": { "kind": "same_grid_region", "start_row": start_row, "start_column": start_column },
+        "axis": "rows_voltage",
+        "device_split": { "type": "per_row_group", "group_size": "voltage_points" },
+        "coordinate": { "axis_row": 0, "skip_fields": 1, "data_start_row": 1 }
+    });
+    config
+}
+
+#[test]
+fn spectra_region_below_or_beside_performance() {
+    let dir = unique_temp_dir("p05_region");
+    // 下方：性能表（8 行）+ 空行 + 光谱区域（波长轴行 + 6 个电压点行）
+    let mut below = stacked();
+    below.push(vec![None; 5]);
+    below.extend(voltage_sheet(0));
+    below.extend(voltage_sheet(1).into_iter().skip(1));
+    // 右侧：光谱区域从第 6 列起，与性能表逐行并排。性能表比光谱区域长，多出来的行在区域里留空
+    let mut beside = stacked();
+    let region = voltage_sheet(0).into_iter().chain(voltage_sheet(1).into_iter().skip(1));
+    for (row, cells) in beside.iter_mut().zip(region) {
+        row.push(None);
+        row.extend(cells);
+    }
+    // 下方分区时，性能区块要靠关键字知道在哪里停（否则会把光谱行当成器件数据）
+    let cases = [("below", below, 9, 0, true), ("beside", beside, 0, 6, false)];
+    for (name, sheet, start_row, start_column, stop) in cases {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_sheet(&sub, "c1", &sheet);
+        let mut config = region_config(start_row, start_column);
+        if stop {
+            config["performance"]["data"] = serde_json::json!({ "stop_keywords": ["wl"] });
+        }
+        let (chip, warning) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(warning, None, "{name}");
+        assert_spectra(&chip);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn spectra_region_inside_each_device_grid() {
+    // 每个器件一个 sheet：上面是性能数据，下面是这个器件自己的光谱
+    let dir = unique_temp_dir("p05_region_per_grid");
+    let mut sheets: Vec<Sheet> = Vec::new();
+    for d in 1..=2 {
+        let mut sheet = plain_sheet(d);
+        sheet.push(vec![None; 4]);
+        sheet.extend(voltage_sheet(d - 1));
+        sheets.push(sheet);
+    }
+    let path = write_workbook(&dir, "c1", &[("Site1", &sheets[0]), ("Site2", &sheets[1])]);
+    let mut config = per_grid_config();
+    // 光谱在性能数据下方：同样要告诉性能区块在哪里停
+    config["performance"]["data"] = serde_json::json!({ "stop_keywords": ["wl"] });
+    config["spectra"] = serde_json::json!({
+        "container": { "kind": "same_grid_region", "start_row": 5 },
+        "axis": "rows_voltage",
+        "device_split": { "type": "per_grid" },
+        "coordinate": { "axis_row": 0, "skip_fields": 1, "data_start_row": 1 }
+    });
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_spectra(&chip);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- P5 数据区的终止与跳过 ----------
+
+#[test]
+fn data_rules_stop_keywords_and_repeated_header() {
+    let dir = unique_temp_dir("p05_data_rules");
+    let expected = json(&expected_chip());
+    // 表尾的统计行：遇到关键字为止。不设规则时它会被并进最后一个器件
+    let mut with_summary = stacked();
+    with_summary.push(vec![Some(T("Summary")), Some(N(99.0)), Some(N(99.0)), Some(N(999.0)), Some(N(99.0))]);
+    // 每个器件块上方重复一遍表头：与表头行相同的行不算数据
+    let mut repeated = vec![titles()];
+    repeated.extend((0..3).map(|i| record(1, i)));
+    repeated.push(titles());
+    repeated.extend((0..3).map(|i| record(2, i)));
+    let cases: [(&str, Sheet, Json); 2] = [
+        ("summary", with_summary, serde_json::json!({ "stop_keywords": ["summary"] })),
+        ("repeated", repeated, serde_json::json!({ "skip_repeated_header": true })),
+    ];
+    for (name, sheet, data) in &cases {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_sheet(&sub, "c1", sheet);
+        let mut config = base_config();
+        config["performance"]["data"] = data.clone();
+        let (chip, _) = parse_with(&config, &path).unwrap_or_else(|e| panic!("{name}：{e}"));
+        assert_eq!(json(&chip), expected, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn data_rule_non_numeric_first_cell() {
+    // 首格本身是数据的表：中间夹着一行文字说明，从它起不算数据
+    let dir = unique_temp_dir("p05_data_non_numeric");
+    let point = |u: f64| vec![Some(N(u)), Some(N(0.1)), Some(N(10.0)), Some(N(5.0))];
+    let note = vec![Some(T("中间夹了一行说明")), Some(N(7.0)), Some(N(7.0)), Some(N(7.0))];
+    let sheet = vec![[T("V"), T("J"), T("L"), T("E")].into_iter().map(Some).collect(), point(0.2), point(0.4), note, point(0.6)];
+    let path = write_sheet(&dir, "c1", &sheet);
+    let mut config = base_config();
+    config["performance"]["layout"] = serde_json::json!({ "type": "whole_grid" });
+    config["performance"]["fields"] = serde_json::json!({ "locator": "by_index", "u": 0, "j": 1, "luminance": 2, "eqe": 3 });
+    config["performance"]["device_name"] = serde_json::json!({ "source": "constant", "template": "{chip}" });
+    config["device_slots"] = serde_json::json!({ "count": "derive_blocks", "mapping": "order", "tags": "letters" });
+    // 不设规则：说明行的首格取不出数值，被当成 U = 0 的一个数据点
+    let (chip, _) = parse_with(&config, &path).unwrap();
+    assert_eq!(chip.devices[0].as_ref().unwrap().u, vec![0.2, 0.4, 0.0, 0.6]);
+    // 设了规则：从说明行起不算数据
+    config["performance"]["data"] = serde_json::json!({ "stop_at_non_numeric_first_cell": true });
+    let (chip, _) = parse_with(&config, &path).unwrap();
+    assert_eq!(chip.devices[0].as_ref().unwrap().u, vec![0.2, 0.4]);
     std::fs::remove_dir_all(&dir).ok();
 }
