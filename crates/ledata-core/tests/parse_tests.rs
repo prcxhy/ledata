@@ -200,13 +200,15 @@ fn parse_dir_mixed_formats_and_errors() {
         .collect();
     write_old_format(&dir, "ca", &old_devices, None);
 
-    // 非 xlsx 文件应被忽略
+    // 不在候选扩展名里的文件被忽略
+    std::fs::write(dir.join("notes.pdf"), "ignore me").unwrap();
+    // 数据文件夹里混入的无关 txt：按文本格式尝试，失败后照常报出来（文件夹的洁净由用户负责）
     std::fs::write(dir.join("notes.txt"), "ignore me").unwrap();
 
     let outcome = parse_dir(&dir).unwrap();
     assert_eq!(outcome.chips.len(), 2);
     assert_eq!(outcome.warnings, vec!["20260101 000000,Data,cb 光谱文件缺失".to_string()]);
-    assert!(outcome.errors.is_empty());
+    assert_eq!(outcome.errors, vec!["notes 表格的格式不受支持".to_string()]);
     let names: Vec<&str> = outcome.chips.iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"ca"));
     assert!(names.contains(&"cb"));
@@ -223,12 +225,22 @@ fn parse_dir_empty_dir_errors() {
 }
 
 #[test]
-fn parse_dir_only_non_xlsx_errors_as_empty() {
-    // 忠实行为：目录内没有任何 .xlsx 时即报"该目录为空"
+fn parse_dir_without_candidates_errors_as_empty() {
+    // 忠实行为：目录内没有任何受支持扩展名的文件时即报"该目录为空"
     let dir = unique_temp_dir("dir_nosupp");
-    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    std::fs::write(dir.join("a.bin"), "x").unwrap();
     let err = parse_dir(&dir).unwrap_err();
     assert_eq!(err.to_string(), "该目录为空");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// txt 在候选之列（内置文本格式）：无关的 txt 解析失败，目录里又没有别的数据时报"没有找到"
+#[test]
+fn parse_dir_with_only_unrelated_text_reports_no_supported_data() {
+    let dir = unique_temp_dir("dir_only_txt");
+    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    let err = parse_dir(&dir).unwrap_err();
+    assert_eq!(err.to_string(), "该目录下没有找到符合支持格式的数据表格");
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -33,9 +33,13 @@ def test_parse_file_invalid_path(tmp_path):
 def test_parse_dir_invalid_path(tmp_path):
     with pytest.raises(lp.InvalidPathError, match="路径不存在"):
         lp.parse_dir(str(tmp_path / "不存在"))
-    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
-    # 忠实行为：目录内没有 .xlsx 即"该目录为空"
+    # 忠实行为：目录内没有受支持扩展名的文件即"该目录为空"（txt 在候选之列，不算）
+    (tmp_path / "a.bin").write_text("x", encoding="utf-8")
     with pytest.raises(lp.EmptyDirError):
+        lp.parse_dir(str(tmp_path))
+    # 无关的 txt 会按文本格式尝试，失败后报"没有找到符合支持格式的数据表格"
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(lp.NoSupportedDataError):
         lp.parse_dir(str(tmp_path))
 
 

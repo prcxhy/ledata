@@ -22,7 +22,7 @@ fn temp_dir(name: &str) -> PathBuf {
 #[test]
 fn every_spreadsheet_format_parses_the_same() {
     // 打开对话框的文件类型跟着内置配置走
-    assert_eq!(supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "tsv"]);
+    assert_eq!(supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv"]);
 
     let (expected, warning): (Chip, _) = parse_file(&fixture("xlsx")).unwrap();
     assert_eq!(warning.as_deref(), Some(MISSING));

@@ -1024,8 +1024,8 @@ fn builtin_text_format() {
     text.push_str(&block(2));
     let text = text.replace("Site1", "Device-1").replace("Site2", "Device-2");
     std::fs::write(dir.join("c1.tsv"), &text).unwrap();
-    // c2 没有光谱文件
-    std::fs::write(dir.join("c2.tsv"), &text).unwrap();
+    // c2 是 .txt 扩展名（同样在候选之列），没有光谱文件
+    std::fs::write(dir.join("c2.txt"), &text).unwrap();
     // 光谱：每行一个波长点，其后是各器件各电压点的强度
     std::fs::write(dir.join("c1_spc.csv"), wavelength_csv(2)).unwrap();
 
@@ -1042,7 +1042,7 @@ fn builtin_text_format() {
         assert_eq!(device.spectra, spectra_of(slot));
     }
     // 光谱文件缺失：性能数据照常返回
-    let (chip, warning) = parse_file(&dir.join("c2.tsv")).unwrap();
+    let (chip, warning) = parse_file(&dir.join("c2.txt")).unwrap();
     assert_eq!(warning.as_deref(), Some("c2 光谱文件缺失"));
     assert_eq!(chip.devices.len(), 2);
     assert!(chip.devices.iter().flatten().all(|device| device.wavelength.is_empty()));
@@ -1052,6 +1052,6 @@ fn builtin_text_format() {
     assert_eq!(outcome.warnings, ["c2 光谱文件缺失"]);
     assert!(outcome.errors.is_empty());
     // 打开对话框的文件类型跟着内置配置走
-    assert_eq!(ledata_core::supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "tsv"]);
+    assert_eq!(ledata_core::supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv"]);
     std::fs::remove_dir_all(&dir).ok();
 }

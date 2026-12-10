@@ -1,6 +1,6 @@
 {
   "name": "text-tsv",
-  "files": { "include": ["*.tsv"] },
+  "files": { "include": ["*.txt", "*.tsv"] },
   "reader": { "kind": "text", "delimiter": "\t", "encoding": "auto", "skip_lines": 2, "comment_prefix": "#", "numbers": { "trim": true } },
   "match": { "min_rows": 3 },
   "chip_name": { "source": "file_stem" },
