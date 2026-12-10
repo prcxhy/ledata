@@ -31,6 +31,30 @@ pub struct FileContext<'a> {
 /// Err(())：配置不适用，或数据不合该格式
 pub type NotApplicable = ();
 
+/// 解析失败的原因。绝大多数情况是"这份配置不适用"，换下一份配置再试；
+/// 个别情况配置对得上、数据本身有问题（例如器件编号重复），带一句说给用户听的原因
+#[derive(Debug)]
+pub enum ParseError {
+    NotApplicable,
+    Data(String),
+}
+
+impl From<()> for ParseError {
+    fn from(_: ()) -> Self {
+        ParseError::NotApplicable
+    }
+}
+
+impl ParseError {
+    /// 入口层的报错文案。`stem` 是文件名主干
+    pub fn message(&self, stem: &str) -> String {
+        match self {
+            ParseError::NotApplicable => format!("{stem} 表格的格式不受支持"),
+            ParseError::Data(reason) => format!("{stem} 表格的格式不受支持（{reason}）"),
+        }
+    }
+}
+
 /// 文件名主干（不含目录与扩展名）
 pub fn stem_of(file_name: &str) -> String {
     Path::new(file_name).file_stem().and_then(|s| s.to_str()).map(str::to_string).unwrap_or_else(|| file_name.to_string())
@@ -46,13 +70,13 @@ pub struct Parsed {
 }
 
 /// 依次尝试适用于该文件名的各份配置。
-/// Err(()) 是有意的：这里只需要"不适用、换下一份"的信号，报错文案由入口层统一给出
-#[allow(clippy::result_unit_err)]
-pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, NotApplicable> {
+/// 都不成功时返回失败原因；几份配置都失败的话，带上"数据有问题"的原因（比"不适用"更有用）
+pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, ParseError> {
     let mut applicable: Vec<&FormatConfig> = configs.iter().filter(|c| c.files.matches(&ctx.file_name)).collect();
     applicable.sort_by_key(|config| std::cmp::Reverse(config.priority));
     // 同一种读取器的结果只读一次；读不出的换下一份配置再试（读取器可能不同）
     let mut cache: Vec<(FileReader, Option<Vec<Grid>>)> = Vec::new();
+    let mut data_problem: Option<String> = None;
     for config in applicable {
         let read = match cache.iter().position(|(reader, _)| *reader == config.reader) {
             Some(index) => index,
@@ -63,12 +87,14 @@ pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, NotA
             }
         };
         if let Some(grids) = &cache[read].1 {
-            if let Ok(parsed) = run(config, ctx, grids) {
-                return Ok(parsed);
+            match run(config, ctx, grids) {
+                Ok(parsed) => return Ok(parsed),
+                Err(ParseError::Data(reason)) => data_problem = Some(reason),
+                Err(ParseError::NotApplicable) => {}
             }
         }
     }
-    Err(())
+    Err(data_problem.map_or(ParseError::NotApplicable, ParseError::Data))
 }
 
 /// 性能网格里的一个器件数据块
@@ -90,7 +116,7 @@ struct Draft {
     has_spectra: bool,
 }
 
-fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, NotApplicable> {
+fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, ParseError> {
     // 格式识别与变体判断看第一个性能网格（原始方向）
     let head = match &cfg.performance.grid {
         GridSelect::ByIndex { index } => *index,
@@ -131,10 +157,11 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
         _ => 0,
     };
 
-    // 槽位号：取编号字符减 1，或按出现顺序
+    // 槽位号：编号减 1（取剩余文字里的一个字符，或整个剩余文字），或按出现顺序
     let site_of = |text: &str, order: usize| -> Result<Option<usize>, NotApplicable> {
         Ok(match perf.site_number {
             SiteNumber::RestChar { index } => Some(ops::digit_at(text, index).and_then(|d| d.checked_sub(1)).ok_or(())?),
+            SiteNumber::RestNumber => Some(ops::parse_site_number(text).and_then(|n| n.checked_sub(1)).ok_or(())?),
             SiteNumber::Order => Some(order),
             SiteNumber::Unspecified => None,
         })
@@ -178,7 +205,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     }
     // 一个器件都没有：表格不合该格式
     if drafts.is_empty() {
-        return Err(());
+        return Err(ParseError::NotApplicable);
     }
 
     let mut warning = None;
@@ -240,33 +267,51 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     let sites: Vec<Option<usize>> = drafts.iter().map(|draft| draft.site).collect();
     let found: Vec<Option<DeviceData>> = drafts.into_iter().map(|draft| keep(&draft).then_some(draft.device)).collect();
 
+    // 槽位数：配置给定的数字（片子上就那么多槽位），或性能数据的块数。不够数的槽位留空
     let count = match cfg.device_slots.count {
         Count::Number(n) => n,
         Count::DeriveBlocks => found.len(),
     };
+    // 配置的槽位数放不下的器件：跳过，最后提示一声
+    let mut overflow = 0usize;
     let mut devices: Vec<Option<DeviceData>> = match cfg.device_slots.mapping {
         Mapping::Order => {
+            overflow = found.len().saturating_sub(count);
             let mut devices = found;
+            devices.truncate(count);
             devices.resize(count, None);
             devices
         }
         Mapping::SiteMinus1 => {
-            // 编号必须落在槽位范围内（旧实现在此处崩溃，对照表 D4）
-            if sites.iter().flatten().any(|site| *site >= count) {
-                return Err(());
-            }
-            // 先标记、后按序填充（与旧实现一致，含编号重复的情况）
-            let mut marked = vec![false; count];
+            // 器件编号重复不是测试设备会导出的结果，不去猜哪一块是对的：整个文件不读
+            let mut seen = vec![false; sites.iter().flatten().map(|site| site + 1).max().unwrap_or(0)];
             for site in sites.iter().flatten() {
-                marked[*site] = true;
+                if std::mem::replace(&mut seen[*site], true) {
+                    return Err(ParseError::Data(format!("器件编号重复：编号 {} 出现了不止一次", site + 1)));
+                }
             }
-            let mut rest = found.into_iter();
-            (0..count).map(|slot| if marked[slot] { rest.next().flatten() } else { None }).collect()
+            // 编号减一就是槽位：编号跳号时中间的槽位为空，编号超出槽位数的器件跳过
+            let mut devices = vec![None; count];
+            for (site, device) in sites.iter().zip(found) {
+                match site {
+                    Some(site) if *site < count => devices[*site] = device,
+                    Some(_) => overflow += 1,
+                    None => {}
+                }
+            }
+            devices
         }
     };
     for device in devices.iter_mut().flatten() {
         device.remove_invalid_voltage();
         device.calc_summary_data();
+    }
+    if overflow > 0 {
+        let text = format!("{} 配置槽位数不足，多余数据已跳过（{overflow} 个器件）", ctx.stem);
+        warning = Some(match warning {
+            Some(previous) => format!("{previous}；{text}"),
+            None => text,
+        });
     }
     Ok(Parsed { chip: Chip { name: chip_name, devices }, warning, spectra_files: spectra_file.into_iter().collect() })
 }

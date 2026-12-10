@@ -178,15 +178,29 @@ fn d3_short_wavelength_header_warns_mismatch() {
 
 // ---------- 器件名与 sheet 名（D4–D6） ----------
 
-/// D4：编号不是 1–8，或去掉前 4 个字符后没有字符可用
+/// D4：编号不是一位数字，或是 0，或去掉前 4 个字符后没有字符可用
 #[test]
-fn d4_device_number_out_of_range_fails() {
+fn d4_unusable_device_number_fails() {
     let dir = unique_temp_dir("diff_d4");
-    for name in ["Site0", "Site9", "SiteX", "Site"] {
+    for name in ["Site0", "SiteX", "Site"] {
         let path = write_new_layout(&dir, &[site(name, 0.0)], 0);
         let err = parse_file(&path).unwrap_err();
         assert_eq!(err.to_string(), unsupported(), "{name}");
     }
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// D16：编号超出配置的槽位数（8 个槽位，编号 9）。旧实现整个文件解析失败；
+/// 现在超出的器件跳过并提示，其余照常
+#[test]
+fn d16_device_number_beyond_slots_is_skipped() {
+    let dir = unique_temp_dir("diff_d16");
+    let rows = [site("Site1", 0.0), blank(), site("Site9", 1.0)];
+    let (chip, warning) = parse_file(&write_new_layout(&dir, &rows, 0)).unwrap();
+    assert_eq!(device(&chip, 0).u, vec![0.0]);
+    assert!(chip.devices[1..].iter().all(Option::is_none));
+    // 与光谱缺失的提示连在一起
+    assert_eq!(warning, Some(format!("{STEM} 光谱文件缺失；{STEM} 配置槽位数不足，多余数据已跳过（1 个器件）")));
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -242,15 +256,15 @@ fn d7_extra_blank_rows_do_not_shift_blocks() {
     fs::remove_dir_all(&wide).ok();
 }
 
-/// D7：块内出现首格为空的行，就在该处切开。切出的两块同名同号，按"先标记、后按序填充"只有先出现的一块入槽
+/// D14：块内出现首格为空的行，器件在该处被切开（D7 的切块规则），两块编号相同。
+/// 编号重复不是测试设备会导出的结果：不去猜哪一块是对的，整个文件不读，报错时说明原因。
+/// 旧实现按"先标记、后按序填充"，静默只留前一块
 #[test]
-fn d7_blank_row_inside_block_splits_it() {
-    let dir = unique_temp_dir("diff_d7c");
+fn d14_duplicate_device_number_is_rejected() {
+    let dir = unique_temp_dir("diff_d14");
     let rows = [site("Site1", 0.0), blank(), site("Site1", 1.0)];
-    let chip = parse_file(&write_new_layout(&dir, &rows, 0)).unwrap().0;
-    assert_eq!(chip.devices.len(), 8);
-    assert_eq!(device(&chip, 0).u, vec![0.0]);
-    assert!(chip.devices[1..].iter().all(Option::is_none));
+    let err = parse_file(&write_new_layout(&dir, &rows, 0)).unwrap_err();
+    assert_eq!(err.to_string(), format!("{STEM} 表格的格式不受支持（器件编号重复：编号 1 出现了不止一次）"));
     fs::remove_dir_all(&dir).ok();
 }
 

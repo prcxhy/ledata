@@ -19,6 +19,8 @@ fn map_err(err: core::CoreError) -> PyErr {
     let msg = err.to_string();
     match err {
         core::CoreError::UnsupportedFormat { .. } => UnsupportedFormatError::new_err(msg),
+        // 数据本身有问题（如器件编号重复）：与"格式不受支持"是同一类失败，文案的括号里说明原因
+        core::CoreError::InvalidData { .. } => UnsupportedFormatError::new_err(msg),
         core::CoreError::EmptyDir => EmptyDirError::new_err(msg),
         core::CoreError::NoSupportedData => NoSupportedDataError::new_err(msg),
     }
@@ -255,7 +257,7 @@ impl ChipPy {
     fn name(&self) -> String {
         self.inner.name.clone()
     }
-    /// 8 槽位，空位为 None（对应 GUI 玻片 A-H）
+    /// 槽位数随格式配置（内置格式为 8），空位为 None（GUI 玻片按槽位顺序排列）
     #[getter]
     fn devices(&self) -> Vec<Option<DeviceDataPy>> {
         self.inner

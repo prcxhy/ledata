@@ -15,9 +15,8 @@ use ledata_core::{Chip, parse_dir, parse_dir_with, parse_file};
 
 type Json = serde_json::Value;
 
-/// 用给定配置解析一个文件；Err 的文案只是给测试定位用
-fn parse_with(config: &Json, path: &Path) -> Result<(Chip, Option<String>), String> {
-    let config = FormatConfig::parse(&config.to_string()).unwrap_or_else(|e| panic!("测试配置不合法：{e}"));
+/// 用给定的配置依次尝试解析一个文件，保留引擎给出的失败原因
+fn parse_full(configs: &[FormatConfig], path: &Path) -> Result<engine::Parsed, engine::ParseError> {
     let parent = path.parent().unwrap();
     let mut dir: Vec<DirEntry> = std::fs::read_dir(parent)
         .unwrap()
@@ -27,7 +26,17 @@ fn parse_with(config: &Json, path: &Path) -> Result<(Chip, Option<String>), Stri
     dir.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
     let ctx = FileContext { path, file_name: file_name.clone(), stem: engine::stem_of(&file_name), dir: &dir };
-    engine::parse(&ctx, std::slice::from_ref(&config)).map(|parsed| (parsed.chip, parsed.warning)).map_err(|_| "配置不适用或数据不合该格式".to_string())
+    engine::parse(&ctx, configs)
+}
+
+/// 把 JSON 形态的配置变成引擎认的配置
+fn load(config: &Json) -> FormatConfig {
+    FormatConfig::parse(&config.to_string()).unwrap_or_else(|e| panic!("测试配置不合法：{e}"))
+}
+
+/// 用给定配置解析一个文件；Err 的文案只是给测试定位用
+fn parse_with(config: &Json, path: &Path) -> Result<(Chip, Option<String>), String> {
+    parse_full(std::slice::from_ref(&load(config)), path).map(|parsed| (parsed.chip, parsed.warning)).map_err(|_| "配置不适用或数据不合该格式".to_string())
 }
 
 /// 基础配置：电子表格、行块布局、记录沿行、按下标定位字段、无光谱。
@@ -1053,5 +1062,199 @@ fn builtin_text_format() {
     assert!(outcome.errors.is_empty());
     // 打开对话框的文件类型跟着内置配置走
     assert_eq!(ledata_core::supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- P1 点数泛化：槽位数、槽位映射、编号 ----------
+
+/// 测试里临时造出来的 &'static str
+fn leaked(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// 各器件块首格的文字：[1, 3, 8] 即 Site1、Site3、Site8
+fn site_names(numbers: impl IntoIterator<Item = usize>) -> Vec<&'static str> {
+    numbers.into_iter().map(|number| leaked(format!("Site{number}"))).collect()
+}
+
+/// 行块表：表头 + 每器件 3 条记录，块之间空一行。
+/// 第 n 个器件（按在表里的次序，从 1 起）的 J、亮度随 n 变化，放错槽位一眼能看出来
+fn numbered_sheet(names: &[&'static str]) -> Sheet {
+    let mut sheet = vec![titles()];
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            sheet.push(vec![None; 5]);
+        }
+        let factor = (index + 1) as f64;
+        for i in 0..3 {
+            sheet.push(vec![
+                Some(T(*name)),
+                Some(N([0.0, 1.0, 2.0][i])),
+                Some(N(if i == 0 { -0.5 } else { 0.1 * factor })),
+                Some(N(if i == 0 { 0.0 } else { 10.0 * factor + i as f64 })),
+                Some(N(if i == 0 { -3.0 } else { 5.0 + i as f64 })),
+            ]);
+        }
+    }
+    sheet
+}
+
+/// 表里第 n 个器件变换后的 J 与亮度
+fn numbered(n: usize) -> (Vec<f64>, Vec<f64>) {
+    let factor = n as f64;
+    (vec![0.0, 0.1 * factor, 0.1 * factor], vec![0.0, 10.0 * factor + 1.0, 10.0 * factor + 2.0])
+}
+
+/// 槽位数、槽位映射、编号规则、命名都可调；行块布局、按列号取字段
+fn slots_config(count: Json, mapping: &str, site: Json, name: Json) -> Json {
+    let mut config = base_config();
+    config["device_slots"] = serde_json::json!({ "count": count, "mapping": mapping, "tags": "letters" });
+    config["performance"]["site_number"] = site;
+    config["performance"]["device_name"] = name;
+    config
+}
+
+fn rest_char() -> Json {
+    serde_json::json!({ "from": "rest_char", "index": 0 })
+}
+
+fn rest_number() -> Json {
+    serde_json::json!({ "from": "rest_number" })
+}
+
+fn by_order() -> Json {
+    serde_json::json!({ "from": "order" })
+}
+
+fn by_name() -> Json {
+    serde_json::json!({ "source": "block_first_cell", "strip_chars": 4, "template": "S{text}@{chip}" })
+}
+
+/// 器件的名字、J、亮度与表里第 `n` 个器件一致
+fn assert_numbered(device: &ledata_core::DeviceData, name: &str, n: usize) {
+    let (j, luminance) = numbered(n);
+    assert_eq!(device.name, name);
+    assert_eq!(device.u, vec![0.0, 1.0, 2.0]);
+    assert_eq!((device.j.clone(), device.luminance.clone()), (j, luminance), "{name}");
+}
+
+#[test]
+fn slot_count_comes_from_the_config() {
+    let dir = unique_temp_dir("p1_slots");
+    // 每个用例一个子目录，片子都叫 c1
+    let sheet = |case: &str, names: &[&'static str]| {
+        let sub = dir.join(case);
+        std::fs::create_dir_all(&sub).unwrap();
+        write_sheet(&sub, "c1", &numbered_sheet(names))
+    };
+    // 4 个槽位（最常见的规格）：4 个器件各归其位
+    let path = sheet("four", &site_names(1..=4));
+    let config = slots_config(serde_json::json!(4), "site_minus_1", rest_char(), by_name());
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(chip.devices.len(), 4);
+    for (slot, device) in chip.devices.iter().enumerate() {
+        assert_numbered(device.as_ref().unwrap(), &format!("S{}@c1", slot + 1), slot + 1);
+    }
+
+    // 8 个槽位只测了 2、5 两个位置：其余槽位为空，测了的按编号入位
+    let path = sheet("two_of_eight", &site_names([2, 5]));
+    let config = slots_config(serde_json::json!(8), "site_minus_1", rest_char(), by_name());
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(chip.devices.len(), 8);
+    assert_numbered(chip.devices[1].as_ref().unwrap(), "S2@c1", 1);
+    assert_numbered(chip.devices[4].as_ref().unwrap(), "S5@c1", 2);
+    for (slot, device) in chip.devices.iter().enumerate() {
+        assert_eq!(device.is_none(), slot != 1 && slot != 4, "槽位 {slot}");
+    }
+
+    // 12 个槽位、两位数的编号：编号规则要用 rest_number。rest_char 只看第一个字符，Site10 起与 Site1 重复
+    let path = sheet("twelve", &site_names(1..=12));
+    let config = slots_config(serde_json::json!(12), "site_minus_1", rest_number(), by_name());
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(chip.devices.len(), 12);
+    for (slot, device) in chip.devices.iter().enumerate() {
+        assert_numbered(device.as_ref().unwrap(), &format!("S{}@c1", slot + 1), slot + 1);
+    }
+    let config = slots_config(serde_json::json!(12), "site_minus_1", rest_char(), by_name());
+    let error = parse_full(std::slice::from_ref(&load(&config)), &path).unwrap_err();
+    assert_eq!(error.message("c1"), "c1 表格的格式不受支持（器件编号重复：编号 1 出现了不止一次）");
+
+    // 前导 0 也认
+    let path = sheet("padded", &["Site03", "Site12"]);
+    let config = slots_config(serde_json::json!(12), "site_minus_1", rest_number(), by_name());
+    let (chip, _) = parse_with(&config, &path).unwrap();
+    assert_numbered(chip.devices[2].as_ref().unwrap(), "S03@c1", 1);
+    assert_numbered(chip.devices[11].as_ref().unwrap(), "S12@c1", 2);
+    assert_eq!(chip.devices.iter().filter(|device| device.is_some()).count(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn more_devices_than_slots_are_skipped_with_a_warning() {
+    let dir = unique_temp_dir("p1_overflow");
+    // 4 个槽位，测了 6 个位置
+    let path = write_sheet(&dir, "c1", &numbered_sheet(&site_names(1..=6)));
+    let skipped = "c1 配置槽位数不足，多余数据已跳过（2 个器件）";
+    // 按编号入槽：编号 5、6 超出槽位，跳过
+    let config = slots_config(serde_json::json!(4), "site_minus_1", rest_number(), by_name());
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning.as_deref(), Some(skipped));
+    assert_eq!(chip.devices.len(), 4);
+    for (slot, device) in chip.devices.iter().enumerate() {
+        assert_numbered(device.as_ref().unwrap(), &format!("S{}@c1", slot + 1), slot + 1);
+    }
+    // 按顺序入槽：只留前 4 个
+    let config = slots_config(serde_json::json!(4), "order", by_order(), by_name());
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning.as_deref(), Some(skipped));
+    assert_eq!(chip.devices.len(), 4);
+    assert_numbered(chip.devices[3].as_ref().unwrap(), "S4@c1", 4);
+    // 槽位数够就不提示
+    let config = slots_config(serde_json::json!(6), "site_minus_1", rest_number(), by_name());
+    assert_eq!(parse_with(&config, &path).unwrap().1, None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn duplicate_device_numbers_are_rejected() {
+    let dir = unique_temp_dir("p1_duplicate");
+    // Site1、Site2、Site1：编号重复不是测试设备会导出的结果，不去猜哪一块是对的，整个文件不读
+    let path = write_sheet(&dir, "c1", &numbered_sheet(&site_names([1, 2, 1])));
+    let config = slots_config(serde_json::json!(4), "site_minus_1", rest_number(), by_name());
+    let error = parse_full(std::slice::from_ref(&load(&config)), &path).unwrap_err();
+    assert_eq!(error.message("c1"), "c1 表格的格式不受支持（器件编号重复：编号 1 出现了不止一次）");
+    // 另一份配置读得出来就按那份算：按顺序入槽的配置不涉及编号
+    let order = slots_config(serde_json::json!(3), "order", by_order(), by_name());
+    let parsed = parse_full(&[load(&config), load(&order)], &path).unwrap();
+    assert_eq!(parsed.chip.devices.len(), 3);
+    assert_eq!(parsed.warning, None);
+    // 几份配置都读不出：报原因，不只是"格式不受支持"
+    let another = slots_config(serde_json::json!(8), "site_minus_1", rest_char(), by_name());
+    let error = parse_full(&[load(&config), load(&another)], &path).unwrap_err();
+    assert_eq!(error.message("c1"), "c1 表格的格式不受支持（器件编号重复：编号 1 出现了不止一次）");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn slot_tags_go_past_h() {
+    let dir = unique_temp_dir("p1_tags");
+    // 28 个器件，按槽位标签命名：A…Z 之后是 AA、AB
+    let path = write_sheet(&dir, "c1", &numbered_sheet(&site_names(1..=28)));
+    let mut config = slots_config(serde_json::json!("derive_blocks"), "order", by_order(), serde_json::json!({ "source": "constant", "template": "{tag}@{chip}" }));
+    let (chip, warning) = parse_with(&config, &path).unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(chip.devices.len(), 28);
+    let names: Vec<&str> = chip.devices.iter().flatten().map(|device| device.name.as_str()).collect();
+    assert_eq!(&names[..2], ["A@c1", "B@c1"]);
+    assert_eq!(&names[24..], ["Y@c1", "Z@c1", "AA@c1", "AB@c1"]);
+    // numbers 标签从 1 起
+    config["device_slots"]["tags"] = serde_json::json!("numbers");
+    let (chip, _) = parse_with(&config, &path).unwrap();
+    let names: Vec<&str> = chip.devices.iter().flatten().map(|device| device.name.as_str()).collect();
+    assert_eq!(&names[7..10], ["8@c1", "9@c1", "10@c1"]);
+    assert_eq!(names[27], "28@c1");
     std::fs::remove_dir_all(&dir).ok();
 }

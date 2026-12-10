@@ -327,6 +327,8 @@ pub struct DeviceName {
 pub enum SiteNumber {
     /// 去前缀后剩余文本的第 index 个字符
     RestChar { index: usize },
+    /// 去前缀后剩余的文本整个是编号：十进制整数，可以是多位数（`Site12` → 12）
+    RestNumber,
     Order,
     #[serde(rename = "none")]
     #[default]
@@ -910,7 +912,7 @@ impl FormatConfig {
             return Err("performance.header：by_header_text 需要至少一行表头（header.size 不能为 0）".into());
         }
         if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
-            return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char）".into());
+            return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char、rest_number）".into());
         }
 
         let spectra = &self.spectra;

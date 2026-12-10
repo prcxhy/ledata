@@ -79,6 +79,14 @@ pub fn digit_at(text: &str, index: usize) -> Option<usize> {
     text.chars().nth(index)?.to_digit(10).map(|d| d as usize)
 }
 
+/// 整个文本是编号：全是十进制数字、至少一位、不溢出（`"12"` → 12，`"01"` → 1）
+pub fn parse_site_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<usize>().ok()
+}
+
 /// 按名称模板生成器件名。占位符只认三个：`{text}` 处理后的来源文本、`{tag}` 槽位标签、`{chip}` 芯片名。
 /// 单趟替换，替换进去的内容不会再被当成占位符；不认识的占位符原样保留（配置校验会拦下）。
 pub fn render_name(template: &str, text: &str, tag: &str, chip: &str) -> String {
@@ -194,6 +202,19 @@ mod tests {
         assert_eq!(digit_at("A1", 0), None);
         assert_eq!(digit_at("1", 3), None);
         assert_eq!(render_name("S{text}@{chip}", "7", "A", "c1"), "S7@c1");
+    }
+
+    #[test]
+    fn site_number_is_the_whole_text() {
+        assert_eq!(parse_site_number("12"), Some(12));
+        assert_eq!(parse_site_number("01"), Some(1));
+        assert_eq!(parse_site_number("0"), Some(0));
+        assert_eq!(parse_site_number(" 1"), None);
+        assert_eq!(parse_site_number("1.0"), None);
+        assert_eq!(parse_site_number("Site1"), None);
+        assert_eq!(parse_site_number(""), None);
+        assert_eq!(parse_site_number("１"), None);
+        assert_eq!(parse_site_number("99999999999999999999999"), None);
     }
 
     #[test]

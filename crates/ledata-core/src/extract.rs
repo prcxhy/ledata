@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::builtin;
-use crate::engine::{self, DirEntry, FileContext, Parsed};
+use crate::engine::{self, DirEntry, FileContext, Parsed, ParseError};
 use crate::error::CoreError;
 use crate::format::FormatConfig;
 use crate::model::Chip;
@@ -25,7 +25,7 @@ pub fn parse_file(path: &Path) -> Result<(Chip, Option<String>), CoreError> {
     let file_name = file_name_of(path);
     let dir = list_dir(parent_of(path)).unwrap_or_default();
     let ctx = FileContext { path, stem: engine::stem_of(&file_name), file_name, dir: &dir };
-    engine::parse(&ctx, builtin::configs()).map(|parsed| (parsed.chip, parsed.warning)).map_err(|()| CoreError::UnsupportedFormat { file: ctx.stem.clone() })
+    engine::parse(&ctx, builtin::configs()).map(|parsed| (parsed.chip, parsed.warning)).map_err(|error| CoreError::from_parse(&ctx.stem, error))
 }
 
 /// 对应 GUI `open_path`：目录批量解析（事件 emit 由宿主 GUI 层完成）
@@ -41,7 +41,7 @@ pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcom
         return Err(CoreError::EmptyDir);
     }
 
-    let results: Vec<Result<Parsed, ()>> = candidates
+    let results: Vec<Result<Parsed, ParseError>> = candidates
         .par_iter()
         .map(|entry| {
             let ctx = FileContext { path: &entry.path, stem: engine::stem_of(&entry.file_name), file_name: entry.file_name.clone(), dir: &entries };
@@ -63,7 +63,8 @@ pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcom
                 outcome.warnings.push(warning);
             }
             Ok(Parsed { chip, warning: None, .. }) => outcome.chips.push(chip),
-            Err(()) => outcome.errors.push(engine::stem_of(&entry.file_name) + " 表格的格式不受支持"),
+            // 报错文案由引擎给：一般是"表格的格式不受支持"，数据本身有问题时括号里说明原因
+            Err(error) => outcome.errors.push(error.message(&engine::stem_of(&entry.file_name))),
         }
     }
     if outcome.chips.is_empty() {
@@ -99,6 +100,10 @@ mod tests {
     fn unsupported_format_message() {
         let e = CoreError::UnsupportedFormat { file: "bad".into() };
         assert_eq!(e.to_string(), "bad 表格的格式不受支持");
+        // 数据本身有问题：同一句话，括号里说明原因
+        let data = CoreError::from_parse("c1", ParseError::Data("器件编号重复：编号 2 出现了不止一次".into()));
+        assert_eq!(data.to_string(), "c1 表格的格式不受支持（器件编号重复：编号 2 出现了不止一次）");
+        assert_eq!(CoreError::from_parse("c1", ParseError::NotApplicable).to_string(), "c1 表格的格式不受支持");
         assert_eq!(CoreError::EmptyDir.to_string(), "该目录为空");
         assert_eq!(
             CoreError::NoSupportedData.to_string(),
