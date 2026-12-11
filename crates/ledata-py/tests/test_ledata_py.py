@@ -20,6 +20,7 @@ def test_exception_hierarchy():
     assert issubclass(lp.EmptyDirError, lp.LeDataError)
     assert issubclass(lp.NoSupportedDataError, lp.LeDataError)
     assert issubclass(lp.InvalidPathError, lp.LeDataError)
+    assert issubclass(lp.InvalidConfigError, lp.LeDataError)
     assert issubclass(lp.LeDataError, Exception)
 
 
@@ -57,6 +58,7 @@ def clean_chip(new_format_dir):
 def test_new_format_parse_file(new_format_dir):
     xlsx, chip = clean_chip(new_format_dir)
     assert isinstance(chip, lp.Chip)
+    assert chip.format == "xpqy-rowblocks"
 
     devices = chip.devices
     assert len(devices) == 8
@@ -151,6 +153,7 @@ def test_new_format_summary_and_spectrum_at(new_format_dir):
 def test_old_format_parse_file(old_format_file):
     chip, warning = lp.parse_file(old_format_file)
     assert warning is None  # 旧格式光谱内嵌，无 warning
+    assert chip.format == "xpqy-columnbands"
     devices = [d for d in chip.devices if d is not None]
     assert len(devices) >= 1
     d = devices[0]
