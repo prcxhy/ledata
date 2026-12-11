@@ -28,6 +28,7 @@ dist-ssr
 
 # Build-staged artifacts (copied by CI release workflow, not committed)
 src-tauri/resources/skill/SKILL.md
+src-tauri/resources/skill-format/SKILL.md
 
 # Rust workspace (target at repo root)
 /target/
