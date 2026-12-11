@@ -1,7 +1,8 @@
-//! 配置驱动的解析引擎。一份配置描述一种表格格式；解析失败（含"配置不适用"）统一返回 Err(())，
+//! 配置驱动的解析引擎。一份配置描述一种表格格式。解析停在哪一步、为什么，用 `Stop` 说清楚；
 //! 由入口层决定尝试下一份配置还是报"格式不受支持"。读取层之上的步骤只认 Grid。
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use crate::grid::Grid;
 use crate::model::{Chip, DeviceData};
 use crate::ops;
 use crate::reader;
+use crate::status::{self, Notice, Stop};
 
 /// 目录里的一个条目
 #[derive(Debug, Clone)]
@@ -28,29 +30,38 @@ pub struct FileContext<'a> {
     pub dir: &'a [DirEntry],
 }
 
-/// Err(())：配置不适用，或数据不合该格式
-pub type NotApplicable = ();
+/// 引擎内部"这份配置不适用"的信号：停在哪一步、为什么
+pub type NotApplicable = Stop;
+
+/// 一份配置在一个文件上停住的地方
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    pub config: String,
+    pub stop: Stop,
+}
+
+impl fmt::Display for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}：停在「{}」：{}", self.config, self.stop.stage().label(), self.stop)
+    }
+}
 
 /// 解析失败的原因。绝大多数情况是"这份配置不适用"，换下一份配置再试；
 /// 个别情况配置对得上、数据本身有问题（例如器件编号重复），带一句说给用户听的原因
 #[derive(Debug)]
 pub enum ParseError {
-    NotApplicable,
-    Data(String),
-}
-
-impl From<()> for ParseError {
-    fn from(_: ()) -> Self {
-        ParseError::NotApplicable
-    }
+    /// 试过的每一份配置各停在哪一步（至少一条）
+    NotApplicable(Vec<Attempt>),
+    /// 配置对得上、数据本身有问题
+    Data(Stop),
 }
 
 impl ParseError {
     /// 入口层的报错文案。`stem` 是文件名主干
     pub fn message(&self, stem: &str) -> String {
         match self {
-            ParseError::NotApplicable => format!("{stem} 表格的格式不受支持"),
-            ParseError::Data(reason) => format!("{stem} 表格的格式不受支持（{reason}）"),
+            ParseError::NotApplicable(_) => format!("{stem} 表格的格式不受支持"),
+            ParseError::Data(stop) => format!("{stem} 表格的格式不受支持（{stop}）"),
         }
     }
 }
@@ -63,38 +74,55 @@ pub fn stem_of(file_name: &str) -> String {
 /// 一次成功的解析
 #[derive(Debug)]
 pub struct Parsed {
+    /// 实际适用的配置
+    pub config: String,
+    /// 轮到这份配置之前，别的配置各停在哪一步
+    pub attempts: Vec<Attempt>,
     pub chip: Chip,
+    /// `notices` 连成的一句话（按顺序用"；"连接），没有提示时为 None
     pub warning: Option<String>,
+    pub notices: Vec<Notice>,
     /// 当作光谱读过的文件。它们是附属文件，目录批量解析时不再当主数据文件
     pub spectra_files: Vec<PathBuf>,
 }
 
 /// 依次尝试适用于该文件名的各份配置。
-/// 都不成功时返回失败原因；几份配置都失败的话，带上"数据有问题"的原因（比"不适用"更有用）
+/// 都不成功时返回每份配置各停在哪一步；其中有"数据有问题"的（例如器件编号重复），
+/// 原因比"不适用"更有用，作为失败原因带回
 pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, ParseError> {
     let mut applicable: Vec<&FormatConfig> = configs.iter().filter(|c| c.files.matches(&ctx.file_name)).collect();
     applicable.sort_by_key(|config| std::cmp::Reverse(config.priority));
     // 同一种读取器的结果只读一次；读不出的换下一份配置再试（读取器可能不同）
-    let mut cache: Vec<(FileReader, Option<Vec<Grid>>)> = Vec::new();
-    let mut data_problem: Option<String> = None;
+    let mut cache: Vec<(FileReader, Result<Vec<Grid>, String>)> = Vec::new();
+    let mut attempts: Vec<Attempt> = Vec::new();
+    let mut data_problem: Option<Stop> = None;
     for config in applicable {
         let read = match cache.iter().position(|(reader, _)| *reader == config.reader) {
             Some(index) => index,
             None => {
-                let grids = reader::read_grids(&config.reader, ctx.path).ok();
+                let grids = reader::read_grids(&config.reader, ctx.path).map_err(|error| error.to_string());
                 cache.push((config.reader.clone(), grids));
                 cache.len() - 1
             }
         };
-        if let Some(grids) = &cache[read].1 {
-            match run(config, ctx, grids) {
-                Ok(parsed) => return Ok(parsed),
-                Err(ParseError::Data(reason)) => data_problem = Some(reason),
-                Err(ParseError::NotApplicable) => {}
-            }
+        let attempt = |stop: Stop| Attempt { config: config.name.clone(), stop };
+        match &cache[read].1 {
+            Ok(grids) => match run(config, ctx, grids) {
+                Ok(mut parsed) => {
+                    parsed.attempts = attempts;
+                    return Ok(parsed);
+                }
+                Err(stop) if stop.is_fatal() => data_problem = Some(stop),
+                Err(stop) => attempts.push(attempt(stop)),
+            },
+            // 文件读不出来：用这种读取器的配置都停在读取这一步
+            Err(reason) => attempts.push(attempt(Stop::Unreadable(reason.clone()))),
         }
     }
-    Err(data_problem.map_or(ParseError::NotApplicable, ParseError::Data))
+    if let Some(stop) = data_problem {
+        return Err(ParseError::Data(stop));
+    }
+    Err(ParseError::NotApplicable(attempts))
 }
 
 /// 性能网格里的一个器件数据块
@@ -116,15 +144,16 @@ struct Draft {
     has_spectra: bool,
 }
 
-fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, ParseError> {
+/// 用一份配置解析一个文件；不适用时返回停在哪一步
+fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, Stop> {
     // 格式识别与变体判断看第一个性能网格（原始方向）
     let head = match &cfg.performance.grid {
         GridSelect::ByIndex { index } => *index,
         GridSelect::All => 0,
     };
-    let head = grids.get(head).ok_or(())?;
-    cfg.matcher.check(head).map_err(|_| ())?;
-    let cfg = &cfg.resolve(head).map_err(|_| ())?;
+    let head = grids.get(head).ok_or(Stop::GridMissing { index: head, total: grids.len() })?;
+    cfg.matcher.check(head).map_err(Stop::MatchRejected)?;
+    let cfg = &cfg.resolve(head).map_err(Stop::VariantInvalid)?;
     let chip_name = chip_name(&cfg.chip_name, &ctx.stem)?;
     let is_vis = cfg.device_kind == DeviceKind::Visible;
     let perf = &cfg.performance;
@@ -134,15 +163,15 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     let along_columns = perf.record_axis == RecordAxis::AlongColumns;
     let perf_grids: Vec<Cow<'_, Grid>> = match (&perf.grid, perf.layout.kind) {
         (GridSelect::All, _) | (_, LayoutKind::PerGrid) => grids.iter().map(|grid| oriented(grid, along_columns)).collect(),
-        (GridSelect::ByIndex { index }, _) => vec![oriented(grids.get(*index).ok_or(())?, along_columns)],
+        (GridSelect::ByIndex { index }, _) => vec![oriented(grids.get(*index).ok_or(Stop::GridMissing { index: *index, total: grids.len() })?, along_columns)],
     };
 
     // 数据区从表头之后开始；最后一个表头行用来识别"重复的表头行"
-    let data_start = perf.header.offset.checked_add(perf.header.size).ok_or(())?;
+    let data_start = perf.header.offset.checked_add(perf.header.size).ok_or(Stop::HeaderBeyondGrid { header: None, height: 0 })?;
     let header_last = (perf.header.size > 0).then_some(data_start - 1);
     let mut blocks = Vec::new();
     for (index, grid) in perf_grids.iter().enumerate() {
-        grid.height().checked_sub(data_start).ok_or(())?;
+        grid.height().checked_sub(data_start).ok_or(Stop::HeaderBeyondGrid { header: Some(data_start), height: grid.height() })?;
         blocks.extend(layout_blocks(grid, index, data_start, header_last, perf)?);
     }
     let (spectra, spectra_file) = Spectra::open(&cfg.spectra, grids, &perf_grids, ctx, &chip_name)?;
@@ -159,9 +188,15 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
 
     // 槽位号：编号减 1（取剩余文字里的一个字符，或整个剩余文字），或按出现顺序
     let site_of = |text: &str, order: usize| -> Result<Option<usize>, NotApplicable> {
+        let text_number =
+            |number: Result<usize, Stop>| number.and_then(|n| n.checked_sub(1).ok_or(Stop::SiteZero { text: text.to_string() }));
         Ok(match perf.site_number {
-            SiteNumber::RestChar { index } => Some(ops::digit_at(text, index).and_then(|d| d.checked_sub(1)).ok_or(())?),
-            SiteNumber::RestNumber => Some(ops::parse_site_number(text).and_then(|n| n.checked_sub(1)).ok_or(())?),
+            SiteNumber::RestChar { index } => Some(text_number(
+                ops::digit_at(text, index).ok_or(Stop::SiteCharNotDigit { text: text.to_string(), index }),
+            )?),
+            SiteNumber::RestNumber => Some(text_number(
+                ops::parse_site_number(text).ok_or_else(|| Stop::SiteNotNumber { text: text.to_string() }),
+            )?),
             SiteNumber::Order => Some(order),
             SiteNumber::Unspecified => None,
         })
@@ -173,11 +208,16 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     let named = |index: usize, block: &Block| -> Result<(String, Option<usize>), NotApplicable> {
         let tag = cfg.device_slots.tags.render(index);
         let raw = match name_spec.source {
-            NameSource::BlockFirstCell => Some(perf_grids[block.grid].cell(block.rows[0], block.first_col).as_text().ok_or(())?),
+            NameSource::BlockFirstCell => Some(
+                perf_grids[block.grid]
+                    .cell(block.rows[0], block.first_col)
+                    .as_text()
+                    .ok_or(Stop::NameCellNotText { block: index, row: block.rows[0], column: block.first_col })?,
+            ),
             // 器件所在网格的名字（例如 sheet 名）
-            NameSource::OwnGridName => Some(perf_grids[block.grid].name.clone().ok_or(())?),
+            NameSource::OwnGridName => Some(perf_grids[block.grid].name.clone().ok_or(Stop::GridUnnamed)?),
             NameSource::PairedGridName => match paired_grids.get(index) {
-                Some(grid) => Some(grid.name.clone().ok_or(())?),
+                Some(grid) => Some(grid.name.clone().ok_or(Stop::GridUnnamed)?),
                 None => None,
             },
             // 不取数据，直接套模板
@@ -187,10 +227,11 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
             // 没有来源文本，编号只能按顺序给；模板用 constant 的 template 或 fallback
             let site = matches!(perf.site_number, SiteNumber::Order).then_some(index);
             let own = (name_spec.source == NameSource::Constant).then_some(name_spec.template.as_str());
-            let template = own.or(name_spec.fallback.as_deref()).ok_or(())?;
+            let template = own.or(name_spec.fallback.as_deref()).ok_or(Stop::FallbackMissing)?;
             return Ok((ops::render_name(template, "", &tag, &chip_name), site));
         };
-        let text = ops::strip_name(&raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars).ok_or(())?;
+        let text = ops::strip_name(&raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars)
+            .ok_or_else(|| name_unusable(&raw, name_spec))?;
         let site = site_of(text, index)?;
         Ok((ops::render_name(&name_spec.template, text, &tag, &chip_name), site))
     };
@@ -205,10 +246,11 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     }
     // 一个器件都没有：表格不合该格式
     if drafts.is_empty() {
-        return Err(ParseError::NotApplicable);
+        let rows = perf_grids.iter().map(|grid| grid.height() - data_start).sum();
+        return Err(Stop::NoBlocks { rows });
     }
 
-    let mut warning = None;
+    let mut notices: Vec<Notice> = Vec::new();
     match &spectra {
         Spectra::None => {}
         // 每个器件一张表：与器件按序配对的光谱网格
@@ -229,8 +271,8 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
             }
         }
         // 全部器件共一张表：独立文件，或同一张网格里的一个区域
-        Spectra::OneTable { table, warning: found, spec } => {
-            warning = found.clone();
+        Spectra::OneTable { table, notice: found, spec } => {
+            notices = found.iter().cloned().collect();
             if let Some(rows) = table {
                 let points = drafts.first().map_or(0, |d| d.device.u.len());
                 if let Some(groups) = table_groups(spec, rows, drafts.len(), points) {
@@ -247,7 +289,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
                     }
                 } else {
                     // 波长轴缺失、行数或列数对不上、不够窗口：整份光谱按"不匹配"处理（对照表 D3）
-                    warning = Some(format!("{} {}", ctx.stem, spec.mismatch_text()));
+                    notices = vec![Notice::SpectraMismatch(spec.mismatch_text().to_string())];
                 }
             }
         }
@@ -261,7 +303,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     // 有保留下来的器件没拿到光谱：提示一声（对照表 D13）。被空器件过滤掉的不算
     if let Spectra::PerGrid { spec, .. } = &spectra {
         if drafts.iter().any(|draft| keep(draft) && !draft.has_spectra) {
-            warning = Some(format!("{} {}", ctx.stem, spec.missing_text()));
+            notices = vec![Notice::SpectraMissing(spec.missing_text().to_string())];
         }
     }
     let sites: Vec<Option<usize>> = drafts.iter().map(|draft| draft.site).collect();
@@ -287,7 +329,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
             let mut seen = vec![false; sites.iter().flatten().map(|site| site + 1).max().unwrap_or(0)];
             for site in sites.iter().flatten() {
                 if std::mem::replace(&mut seen[*site], true) {
-                    return Err(ParseError::Data(format!("器件编号重复：编号 {} 出现了不止一次", site + 1)));
+                    return Err(Stop::DuplicateSite { site: site + 1 });
                 }
             }
             // 编号减一就是槽位：编号跳号时中间的槽位为空，编号超出槽位数的器件跳过
@@ -307,13 +349,16 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
         device.calc_summary_data();
     }
     if overflow > 0 {
-        let text = format!("{} 配置槽位数不足，多余数据已跳过（{overflow} 个器件）", ctx.stem);
-        warning = Some(match warning {
-            Some(previous) => format!("{previous}；{text}"),
-            None => text,
-        });
+        notices.push(Notice::SlotsOverflow { count: overflow });
     }
-    Ok(Parsed { chip: Chip { name: chip_name, devices }, warning, spectra_files: spectra_file.into_iter().collect() })
+    Ok(Parsed {
+        config: cfg.name.clone(),
+        attempts: Vec::new(),
+        chip: Chip { name: chip_name, devices },
+        warning: status::render(&notices, &ctx.stem),
+        notices,
+        spectra_files: spectra_file.into_iter().collect(),
+    })
 }
 
 /// 横向记录的网格转成"记录沿行"；其余原样借用
@@ -364,12 +409,12 @@ fn layout_blocks(grid: &Grid, grid_index: usize, data_start: usize, header_last:
         // 整张表的数据区就是一个器件；per_grid 时调用方会对每个网格各调一次，效果相同
         LayoutKind::WholeGrid | LayoutKind::PerGrid => vec![block(cut(0, rows), 0, grid.width())],
         LayoutKind::ColumnBands => {
-            let band_width = layout.band_width.filter(|w| *w > 0).ok_or(())?;
+            let band_width = layout.band_width.filter(|w| *w > 0).ok_or(Stop::LayoutIncomplete)?;
             // 只取完整落在网格内的列块
             (0..grid.width() / band_width).map(|i| block(cut(i * band_width, rows.clone()), i * band_width, band_width)).collect()
         }
         LayoutKind::RowBands => {
-            let separator = layout.separator.as_ref().ok_or(())?;
+            let separator = layout.separator.as_ref().ok_or(Stop::LayoutIncomplete)?;
             let SeparatorKind::BlankLine = separator.kind;
             let trim = separator.trim;
             ops::row_bands(grid, data_start, data_end, |row| is_skipped(row) || ops::blank_first_cell(grid, row, trim))
@@ -420,14 +465,15 @@ fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &Performan
                     .into_iter()
                     .flatten()
                     .find_map(|row| header_column(grid, row, block.first_col..block.first_col + block.width, text))
-                    .ok_or(())
+                    .ok_or_else(|| Stop::FieldHeaderMissing { keyword: text.trim().to_string() })
             }
         }
     };
     let (u, j, luminance, eqe) = (column(&fields.u)?, column(&fields.j)?, column(&fields.luminance)?, column(&fields.eqe)?);
     // 配置声明的字段必须落在网格内（旧实现在这里越界崩溃）
-    if fields.locator == Locator::ByIndex && u.max(j).max(luminance).max(eqe) >= grid.width() {
-        return Err(());
+    let last = u.max(j).max(luminance).max(eqe);
+    if fields.locator == Locator::ByIndex && last >= grid.width() {
+        return Err(Stop::FieldBeyondGrid { column: last, width: grid.width() });
     }
     for (index, &row) in block.rows.iter().enumerate() {
         let value = |col: usize| grid.cell(row, col).as_f64().unwrap_or(0.0);
@@ -459,7 +505,21 @@ fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &Performan
 fn chip_name(spec: &ChipName, stem: &str) -> Result<String, NotApplicable> {
     match spec {
         ChipName::FileStem => Ok(stem.to_string()),
-        ChipName::FilenameParts { separator, index } => stem.split(separator.as_str()).nth(*index).map(str::to_string).ok_or(()),
+        ChipName::FilenameParts { separator, index } => stem
+            .split(separator.as_str())
+            .nth(*index)
+            .map(str::to_string)
+            .ok_or(Stop::ChipNamePartMissing { separator: separator.clone(), index: *index }),
+    }
+}
+
+/// 器件名的来源文本按配置去前缀 / 去字符，却去不掉（对照表 D5、D6）
+fn name_unusable(raw: &str, spec: &DeviceName) -> Stop {
+    match (spec.strip_prefix.as_deref(), spec.strip_chars) {
+        (Some(prefix), _) => Stop::NamePrefixMissing { text: raw.to_string(), prefix: prefix.to_string() },
+        (_, Some(chars)) => Stop::NameTooShort { text: raw.to_string(), chars },
+        // 两样都没指定时去前缀这一步不会失败
+        _ => Stop::NameTooShort { text: raw.to_string(), chars: raw.chars().count() },
     }
 }
 
@@ -473,8 +533,8 @@ enum Spectra<'a> {
     /// 每个器件一张表（与器件按序配对）。`rows` 是各表统一的数据行数，以首个非空表为准
     PerGrid { tables: Vec<Option<Table>>, rows: usize, spec: &'a SpectraSpec },
     /// 全部器件共一张表：独立文件，或同一张网格里的一个区域。
-    /// table 为 None 表示整份光谱不可用，这时 warning 一定有值
-    OneTable { table: Option<Table>, warning: Option<String>, spec: &'a SpectraSpec },
+    /// table 为 None 表示整份光谱不可用，这时 notice 一定有值
+    OneTable { table: Option<Table>, notice: Option<Notice>, spec: &'a SpectraSpec },
 }
 
 impl<'a> Spectra<'a> {
@@ -487,7 +547,7 @@ impl<'a> Spectra<'a> {
             if spec.device_split.kind == DeviceSplitKind::PerGrid {
                 Spectra::PerGrid { tables, rows, spec }
             } else {
-                Spectra::OneTable { table: tables.into_iter().next().flatten(), warning: None, spec }
+                Spectra::OneTable { table: tables.into_iter().next().flatten(), notice: None, spec }
             }
         };
         let (spectra, file) = match &spec.container {
@@ -498,11 +558,11 @@ impl<'a> Spectra<'a> {
                 (split(perf_grids.iter().map(|grid| Some(region_numbers(grid, *start_row, *start_column))).collect()), None)
             }
             Container::ExternalFile { reader } => {
-                let Located { tables, warning, file } = open_external(spec, reader, ctx, chip_name)?;
+                let Located { tables, notice, file } = open_external(spec, reader, ctx, chip_name)?;
                 // 整份光谱不可用（找不到文件、读不出）时提示文案已经定好，按"一张表"带回；
                 // 否则分节的文本文件一节一个器件，不分节的整份是一张表
-                let spectra = if warning.is_some() || spec.device_split.kind != DeviceSplitKind::PerGrid {
-                    Spectra::OneTable { table: tables.into_iter().next().flatten(), warning, spec }
+                let spectra = if notice.is_some() || spec.device_split.kind != DeviceSplitKind::PerGrid {
+                    Spectra::OneTable { table: tables.into_iter().next().flatten(), notice, spec }
                 } else {
                     let rows = uniform_rows(&tables, data_start_row);
                     Spectra::PerGrid { tables, rows, spec }
@@ -642,18 +702,18 @@ fn store(draft: &mut Draft, spec: &SpectraSpec, wavelength: Vec<f64>, values: Ve
     draft.device.spectra = values.iter().map(|row| ops::window(row, start, end).to_vec()).collect();
 }
 
-/// 找到的光谱文件读出的各张表（分节的文本文件一节一张）；tables 为空时 warning 说明原因。
+/// 找到的光谱文件读出的各张表（分节的文本文件一节一张）；tables 为空时 notice 说明原因。
 /// file 是读过的那个文件（哪怕没读出来），它属于这个芯片，是附属文件
 struct Located {
     tables: Vec<Option<Table>>,
-    warning: Option<String>,
+    notice: Option<Notice>,
     file: Option<PathBuf>,
 }
 
 fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<Located, NotApplicable> {
-    let locate = spec.locate.as_ref().ok_or(())?;
+    let locate = spec.locate.as_ref().ok_or(Stop::SpectraSetupInvalid)?;
     if !matches!(reader, FileReader::Text(_)) {
-        return Err(());
+        return Err(Stop::SpectraSetupInvalid);
     }
     // 同一芯片有多个匹配时取文件名排序后的第一个（对照表 D11）
     let mut hits: Vec<&DirEntry> = ctx.dir
@@ -672,23 +732,22 @@ fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chi
         .collect();
     hits.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 
-    let warn = |text: &str| Some(format!("{} {}", ctx.stem, text));
-    let failed = |text: &str, file: Option<PathBuf>| Located { tables: Vec::new(), warning: warn(text), file };
+    let failed = |notice: Notice, file: Option<PathBuf>| Located { tables: Vec::new(), notice: Some(notice), file };
     let Some(entry) = hits.first() else {
-        return Ok(failed(spec.missing_text(), None));
+        return Ok(failed(Notice::SpectraMissing(spec.missing_text().to_string()), None));
     };
     let file = Some(entry.path.clone());
     let grids = match reader::read_grids(reader, &entry.path) {
         Ok(grids) => grids,
         // 读不出来（含按配置的编码解不出）按读不了处理（对照表 D1）
-        Err(_) => return Ok(failed(spec.unreadable_text(), file)),
+        Err(_) => return Ok(failed(Notice::SpectraUnreadable(spec.unreadable_text().to_string()), file)),
     };
     // 文件里没有任何数据行：与找不到文件是同一回事
     if grids.is_empty() {
-        return Ok(failed(spec.missing_text(), file));
+        return Ok(failed(Notice::SpectraMissing(spec.missing_text().to_string()), file));
     }
     // 结构对不上（例如只有一行表头，对照表 D2）由调用方按"不匹配"处理
-    Ok(Located { tables: grids.iter().map(|grid| Some(text_table(grid))).collect(), warning: None, file })
+    Ok(Located { tables: grids.iter().map(|grid| Some(text_table(grid))).collect(), notice: None, file })
 }
 
 fn has_extension(allowed: &[String], file_name: &str) -> bool {

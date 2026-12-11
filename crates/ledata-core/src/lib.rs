@@ -9,14 +9,17 @@ pub mod grid;
 pub mod model;
 pub mod ops;
 mod reader;
+pub mod status;
 
 pub use builtin::supported_extensions;
 pub use consumer::{
     chip_spectra_at, device_spectrum_at, nearest_voltage_index, matches_site, ChipSummary,
     DeviceSummary, SpectraSummary, SpectrumPoint,
 };
+pub use engine::{Attempt, ParseError};
 pub use error::CoreError;
 pub use export::{performance_csv, spectra_csv};
-pub use extract::{parse_dir, parse_dir_with, parse_file, DirOutcome};
+pub use extract::{parse_dir, parse_dir_with, parse_file, DirOutcome, Failure, Matched};
 pub use format::FormatConfig;
 pub use model::{Chip, DeviceData};
+pub use status::{Notice, Stage, Stop};

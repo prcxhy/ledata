@@ -7,17 +7,37 @@ use std::path::{Path, PathBuf};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::builtin;
-use crate::engine::{self, DirEntry, FileContext, Parsed, ParseError};
+use crate::engine::{self, Attempt, DirEntry, FileContext, Parsed, ParseError};
 use crate::error::CoreError;
 use crate::format::FormatConfig;
 use crate::model::Chip;
 
-/// 目录批量解析结果；warnings/errors 与 GUI 弹窗/事件的文案逐字一致
+/// 目录批量解析结果；warnings / errors 与 GUI 弹窗、事件的文案逐字一致，
+/// matched / failures 是同一批结果的结构化形式，给诊断用
 #[derive(Debug)]
 pub struct DirOutcome {
     pub chips: Vec<Chip>,
+    /// 与 chips 一一对应：各片子用的配置，以及轮到它之前别的配置各停在哪一步
+    pub matched: Vec<Matched>,
     pub warnings: Vec<String>,
+    /// 与 failures 一一对应的文案
     pub errors: Vec<String>,
+    /// 读不出结果的文件：文件名主干与失败原因（每份配置各停在哪一步）
+    pub failures: Vec<Failure>,
+}
+
+/// 一个读出结果的文件用了哪份配置
+#[derive(Debug)]
+pub struct Matched {
+    pub config: String,
+    pub attempts: Vec<Attempt>,
+}
+
+/// 一个读不出结果的文件
+#[derive(Debug)]
+pub struct Failure {
+    pub stem: String,
+    pub error: ParseError,
 }
 
 /// 对应 GUI `open_one_file`：单文件解析，按配置顺序尝试（旧格式在前）
@@ -52,19 +72,27 @@ pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcom
     // 被某个芯片当作光谱读过的文件是附属文件：不再当主数据文件，它的解析结果与报错都不要
     let consumed: HashSet<PathBuf> = results.iter().flatten().flat_map(|parsed| parsed.spectra_files.iter().cloned()).collect();
 
-    let mut outcome = DirOutcome { chips: Vec::new(), warnings: Vec::new(), errors: Vec::new() };
+    let mut outcome = DirOutcome { chips: Vec::new(), matched: Vec::new(), warnings: Vec::new(), errors: Vec::new(), failures: Vec::new() };
     for (entry, result) in candidates.iter().zip(results) {
         if consumed.contains(&entry.path) {
             continue;
         }
         match result {
-            Ok(Parsed { chip, warning: Some(warning), .. }) => {
+            Ok(Parsed { chip, warning: Some(warning), config, attempts, .. }) => {
                 outcome.chips.push(chip);
+                outcome.matched.push(Matched { config, attempts });
                 outcome.warnings.push(warning);
             }
-            Ok(Parsed { chip, warning: None, .. }) => outcome.chips.push(chip),
+            Ok(Parsed { chip, config, attempts, .. }) => {
+                outcome.chips.push(chip);
+                outcome.matched.push(Matched { config, attempts });
+            }
             // 报错文案由引擎给：一般是"表格的格式不受支持"，数据本身有问题时括号里说明原因
-            Err(error) => outcome.errors.push(error.message(&engine::stem_of(&entry.file_name))),
+            Err(error) => {
+                let stem = engine::stem_of(&entry.file_name);
+                outcome.errors.push(error.message(&stem));
+                outcome.failures.push(Failure { stem, error });
+            }
         }
     }
     if outcome.chips.is_empty() {
@@ -94,16 +122,17 @@ fn parent_of(path: &Path) -> &Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::Stop;
 
     // parse_file 对格式不支持文件的错误文案与原 GUI 逐字一致
     #[test]
     fn unsupported_format_message() {
-        let e = CoreError::UnsupportedFormat { file: "bad".into() };
+        let e = CoreError::UnsupportedFormat { file: "bad".into(), attempts: Vec::new() };
         assert_eq!(e.to_string(), "bad 表格的格式不受支持");
         // 数据本身有问题：同一句话，括号里说明原因
-        let data = CoreError::from_parse("c1", ParseError::Data("器件编号重复：编号 2 出现了不止一次".into()));
+        let data = CoreError::from_parse("c1", ParseError::Data(Stop::DuplicateSite { site: 2 }));
         assert_eq!(data.to_string(), "c1 表格的格式不受支持（器件编号重复：编号 2 出现了不止一次）");
-        assert_eq!(CoreError::from_parse("c1", ParseError::NotApplicable).to_string(), "c1 表格的格式不受支持");
+        assert_eq!(CoreError::from_parse("c1", ParseError::NotApplicable(Vec::new())).to_string(), "c1 表格的格式不受支持");
         assert_eq!(CoreError::EmptyDir.to_string(), "该目录为空");
         assert_eq!(
             CoreError::NoSupportedData.to_string(),
