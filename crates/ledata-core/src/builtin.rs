@@ -1,4 +1,4 @@
-//! 内置格式配置。P0 阶段随二进制编译，P2 起再支持从配置目录加载用户配置。
+//! 内置格式配置，随二进制编译。用户配置从配置目录加载，见 `catalog.rs`。
 
 use std::sync::OnceLock;
 
@@ -6,7 +6,8 @@ use crate::format::FormatConfig;
 
 static CONFIGS: OnceLock<[FormatConfig; 3]> = OnceLock::new();
 
-/// 尝试顺序即数组顺序（旧格式在前，与旧实现的回退链一致；文本格式只在电子表格都试过之后）
+/// 尝试顺序即数组顺序（旧格式在前，与旧实现的回退链一致；文本格式只在电子表格都试过之后）；
+/// 用户配置排在它们之后，`priority` 更大的配置除外
 pub fn configs() -> &'static [FormatConfig] {
     CONFIGS.get_or_init(|| {
         [
@@ -15,17 +16,6 @@ pub fn configs() -> &'static [FormatConfig] {
             load(include_str!("../formats/text-tsv.json")),
         ]
     })
-}
-
-/// 内置配置能打开的文件扩展名，按配置顺序去重。宿主用它生成打开对话框里的文件类型
-pub fn supported_extensions() -> Vec<String> {
-    let mut extensions: Vec<String> = Vec::new();
-    for extension in configs().iter().flat_map(|config| config.files.extensions()) {
-        if !extensions.iter().any(|known| known.eq_ignore_ascii_case(extension)) {
-            extensions.push(extension.to_string());
-        }
-    }
-    extensions
 }
 
 fn load(text: &str) -> FormatConfig {

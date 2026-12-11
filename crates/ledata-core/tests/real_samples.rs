@@ -3,6 +3,8 @@
 //! 旧解析器删除后不再有逐字节对拍的基准，这里只核对规模：每个样例目录都能解析，芯片数、提示数、报错数
 //! 与已知情况一致（2026-12-09 对拍通过时的结果）。数值是 2026-12 的三份样例，样例换了要相应更新。
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +29,8 @@ fn real_sample_dirs() -> Option<Vec<PathBuf>> {
 
 #[test]
 fn real_samples_parse_as_before() {
+    // 只用内置配置：不去读开发机上配置目录里的用户配置
+    common::isolate_config_dir();
     let Some(dirs) = real_sample_dirs() else {
         eprintln!("真实样例缓存不可用，跳过（先跑一次 crates/ledata-py 的 pytest）");
         return;

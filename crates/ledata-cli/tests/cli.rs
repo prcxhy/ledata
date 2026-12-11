@@ -62,8 +62,11 @@ fn write_new_format_fixture(dir: &Path, chip: &str) -> PathBuf {
     path
 }
 
+/// 只用内置配置：不去读开发机上配置目录里的用户配置
 fn cmd() -> Command {
-    Command::cargo_bin("ledata-cli").unwrap()
+    let mut command = Command::cargo_bin("ledata-cli").unwrap();
+    command.env("LEDATA_CONFIG_DIR", unique_temp_dir("no_user_configs"));
+    command
 }
 
 #[test]

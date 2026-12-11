@@ -2,6 +2,8 @@
 //! 按扩展名分派给 calamine 的各个读取器，经内置配置解析的结果必须一致。
 //! 夹具由 `tests/fixtures/family/generate.py` 生成（xls / xlsm / xlsb 为 Excel 另存，ods 按 ODF 规范手写）。
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use ledata_core::{Chip, parse_file, supported_extensions};
@@ -21,7 +23,9 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn every_spreadsheet_format_parses_the_same() {
-    // 打开对话框的文件类型跟着内置配置走
+    // 只用内置配置：不去读开发机上配置目录里的用户配置
+    common::isolate_config_dir();
+    // 打开对话框的文件类型跟着可用配置走
     assert_eq!(supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv"]);
 
     let (expected, warning): (Chip, _) = parse_file(&fixture("xlsx")).unwrap();
@@ -46,6 +50,7 @@ fn every_spreadsheet_format_parses_the_same() {
 
 #[test]
 fn file_names_match_without_regard_to_case() {
+    common::isolate_config_dir();
     // Windows 的文件名不区分大小写：大写扩展名的数据文件以前会被当成不支持的格式
     let dir = temp_dir("case");
     let upper = dir.join("20260101 000000,Data,fam.XLSX");
@@ -58,6 +63,7 @@ fn file_names_match_without_regard_to_case() {
 
 #[test]
 fn unreadable_spreadsheets_are_reported_gracefully() {
+    common::isolate_config_dir();
     // 扩展名在支持范围内、内容却不是表格：报"格式不受支持"，不 panic
     let dir = temp_dir("broken");
     let path = dir.join("broken.xls");

@@ -201,10 +201,27 @@ pub fn write_old_format_custom(dir: &Path, chip: &str, devices: &[OldDeviceSpec]
     path
 }
 
+/// 走默认入口（`parse_file` / `parse_dir`，会读配置目录）的测试不去读开发机上真实的配置目录：
+/// `LEDATA_CONFIG_DIR` 指到一个空目录。多数测试一开始就调用 `unique_temp_dir`，所以放在那里顺手做掉；
+/// 不建临时目录的测试自己调一次
+pub fn isolate_config_dir() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let dir = temp_dir_path("no_user_configs");
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LEDATA_CONFIG_DIR", dir);
+    });
+}
+
 pub fn unique_temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ledata_core_{}_{}_{}", tag, std::process::id(), chrono_suffix()));
+    isolate_config_dir();
+    let dir = temp_dir_path(tag);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn temp_dir_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("ledata_core_{tag}_{}_{}", std::process::id(), chrono_suffix()))
 }
 
 fn chrono_suffix() -> u128 {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
-use crate::builtin;
+use crate::catalog;
 use crate::engine::{self, Attempt, DirEntry, FileContext, Parsed, ParseError};
 use crate::error::CoreError;
 use crate::format::FormatConfig;
@@ -40,17 +40,38 @@ pub struct Failure {
     pub error: ParseError,
 }
 
-/// 对应 GUI `open_one_file`：单文件解析，按配置顺序尝试（旧格式在前）
+/// 单文件解析的结果
+#[derive(Debug)]
+pub struct FileOutcome {
+    pub chip: Chip,
+    /// 提示连成的一句话，没有提示时为 None
+    pub warning: Option<String>,
+    /// 用的配置，以及轮到它之前别的配置各停在哪一步
+    pub matched: Matched,
+}
+
+/// 对应 GUI `open_one_file`：单文件解析，用当前可用的全部配置（内置 + 配置目录）
 pub fn parse_file(path: &Path) -> Result<(Chip, Option<String>), CoreError> {
+    parse_file_with(path, &catalog::load().configs).map(|outcome| (outcome.chip, outcome.warning))
+}
+
+/// 用给定的配置解析单个文件
+pub fn parse_file_with(path: &Path, configs: &[FormatConfig]) -> Result<FileOutcome, CoreError> {
     let file_name = file_name_of(path);
     let dir = list_dir(parent_of(path)).unwrap_or_default();
     let ctx = FileContext { path, stem: engine::stem_of(&file_name), file_name, dir: &dir };
-    engine::parse(&ctx, builtin::configs()).map(|parsed| (parsed.chip, parsed.warning)).map_err(|error| CoreError::from_parse(&ctx.stem, error))
+    engine::parse(&ctx, configs)
+        .map(|parsed| FileOutcome {
+            chip: parsed.chip,
+            warning: parsed.warning,
+            matched: Matched { config: parsed.config, attempts: parsed.attempts },
+        })
+        .map_err(|error| CoreError::from_parse(&ctx.stem, error))
 }
 
-/// 对应 GUI `open_path`：目录批量解析（事件 emit 由宿主 GUI 层完成）
+/// 对应 GUI `open_path`：目录批量解析，用当前可用的全部配置（事件 emit 由宿主 GUI 层完成）
 pub fn parse_dir(path: &Path) -> Result<DirOutcome, CoreError> {
-    parse_dir_with(path, builtin::configs())
+    parse_dir_with(path, &catalog::load().configs)
 }
 
 /// 用给定的配置做目录批量解析：文件名落在某份配置 `files.include` 里的都是候选

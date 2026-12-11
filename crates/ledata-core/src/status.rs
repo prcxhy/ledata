@@ -178,6 +178,8 @@ pub enum Notice {
     SpectraMismatch(String),
     /// 器件多于配置的槽位数，多出的已跳过
     SlotsOverflow { count: usize },
+    /// 配置目录里的一份配置有错，已忽略；`file` 是文件名
+    ConfigInvalid { file: String, reason: String },
 }
 
 impl Notice {
@@ -185,6 +187,7 @@ impl Notice {
         match self {
             Notice::SpectraMissing(_) | Notice::SpectraUnreadable(_) | Notice::SpectraMismatch(_) => Stage::Spectra,
             Notice::SlotsOverflow { .. } => Stage::Slots,
+            Notice::ConfigInvalid { .. } => Stage::Config,
         }
     }
 
@@ -195,6 +198,7 @@ impl Notice {
                 format!("{stem} {text}")
             }
             Notice::SlotsOverflow { count } => format!("{stem} 配置槽位数不足，多余数据已跳过（{count} 个器件）"),
+            Notice::ConfigInvalid { file, reason } => format!("配置文件 {file} 有错，已忽略：{reason}"),
         }
     }
 }
@@ -261,5 +265,7 @@ mod tests {
         assert_eq!(Notice::SpectraUnreadable("光谱文件无法解码".into()).text("c1"), "c1 光谱文件无法解码");
         assert_eq!(Notice::SpectraMismatch("光谱文件不匹配".into()).text("c1"), "c1 光谱文件不匹配");
         assert_eq!(Notice::SlotsOverflow { count: 1 }.stage(), Stage::Slots);
+        assert_eq!(Notice::ConfigInvalid { file: "a.json".into(), reason: "未知字段 foo".into() }.text("c1"), "配置文件 a.json 有错，已忽略：未知字段 foo");
+        assert_eq!(Notice::ConfigInvalid { file: "a.json".into(), reason: String::new() }.stage(), Stage::Config);
     }
 }
