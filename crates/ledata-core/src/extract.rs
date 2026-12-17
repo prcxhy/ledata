@@ -26,9 +26,11 @@ pub struct DirOutcome {
     pub failures: Vec<Failure>,
 }
 
-/// 一个读出结果的文件用了哪份配置
+/// 一个读出结果的文件用了哪份配置。`stem` 是文件名主干：片名可能与它不同（取自文件名的一段、目录名），
+/// 或者一个片子由多个文件合成
 #[derive(Debug)]
 pub struct Matched {
+    pub stem: String,
     pub config: String,
     pub attempts: Vec<Attempt>,
 }
@@ -64,7 +66,7 @@ pub fn parse_file_with(path: &Path, configs: &[FormatConfig]) -> Result<FileOutc
         .map(|parsed| FileOutcome {
             chip: parsed.chip,
             warning: parsed.warning,
-            matched: Matched { config: parsed.config, attempts: parsed.attempts },
+            matched: Matched { stem: ctx.stem.clone(), config: parsed.config, attempts: parsed.attempts },
         })
         .map_err(|error| CoreError::from_parse(&ctx.stem, error))
 }
@@ -98,19 +100,19 @@ pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcom
         if consumed.contains(&entry.path) {
             continue;
         }
+        let stem = engine::stem_of(&entry.file_name);
         match result {
             Ok(Parsed { chip, warning: Some(warning), config, attempts, .. }) => {
                 outcome.chips.push(chip);
-                outcome.matched.push(Matched { config, attempts });
+                outcome.matched.push(Matched { stem: stem.clone(), config, attempts });
                 outcome.warnings.push(warning);
             }
             Ok(Parsed { chip, config, attempts, .. }) => {
                 outcome.chips.push(chip);
-                outcome.matched.push(Matched { config, attempts });
+                outcome.matched.push(Matched { stem: stem.clone(), config, attempts });
             }
             // 报错文案由引擎给：一般是"表格的格式不受支持"，数据本身有问题时括号里说明原因
             Err(error) => {
-                let stem = engine::stem_of(&entry.file_name);
                 outcome.errors.push(error.message(&stem));
                 outcome.failures.push(Failure { stem, error });
             }

@@ -217,7 +217,9 @@ fn main() -> ExitCode {
             Ok(outcome) => {
                 if args.debug {
                     for (chip, matched) in outcome.chips.iter().zip(&outcome.matched) {
-                        eprintln!("[debug] 芯片 {} 由 {} 读出", chip.name, matched.config);
+                        // 片名与文件名主干不同时一并报，Agent 才对得上是哪个文件
+                        let chip_note = if chip.name == matched.stem { String::new() } else { format!("（芯片 {}）", chip.name) };
+                        eprintln!("[debug] {} 由 {} 读出{chip_note}", matched.stem, matched.config);
                         for attempt in &matched.attempts {
                             eprintln!("[debug] \t{attempt}");
                         }

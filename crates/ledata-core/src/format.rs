@@ -696,9 +696,16 @@ impl Files {
             && !self.exclude.iter().any(|pattern| ops::wildcard_match(&pattern.to_lowercase(), &file_name))
     }
 
-    /// include 里 `*.扩展名` 形式的通配对应的扩展名；其他形式的通配不产生扩展名
+    /// 每种写法对应的扩展名：最后一个通配符之后、以字面的 `.扩展名` 结尾的都算——`*.txt`、`PEQE.txt`、`export-*.dat`、`*Data,*.xlsx`。
+    /// 结尾不是字面扩展名的（`*`、`data*`、`*.t?t`）不产生扩展名
     pub fn extensions(&self) -> impl Iterator<Item = &str> {
-        self.include.iter().filter_map(|pattern| pattern.strip_prefix("*."))
+        self.include.iter().filter_map(|pattern| {
+            let (head, tail) = pattern.split_at(pattern.rfind(['*', '?']).map_or(0, |at| at + 1));
+            // 没有通配符时，开头就是点的（如 ".txt" 这样的隐藏文件名）不算扩展名
+            let dot = tail.rfind('.').filter(|&at| at > 0 || !head.is_empty())?;
+            let extension = &tail[dot + 1..];
+            (!extension.is_empty() && !extension.contains(['*', '?'])).then_some(extension)
+        })
     }
 }
 
@@ -796,7 +803,9 @@ pub struct FormatConfig {
 
 impl FormatConfig {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let config: FormatConfig = serde_json::from_str(text).map_err(|e| format!("配置 JSON 无法解析：{e}"))?;
+        let mut config: FormatConfig = serde_json::from_str(text).map_err(|e| format!("配置 JSON 无法解析：{e}"))?;
+        // 配置名去首尾空白：清单、按名字选配置、重名判断都按去过的算
+        config.name = config.name.trim().to_string();
         config.validate()?;
         Ok(config)
     }
@@ -1177,6 +1186,30 @@ mod tests {
         let err = parse(&format!("{}, {same_stem}", performance(&[ROW_BANDS_OK, FIELDS, NAME]))).unwrap_err();
         assert!(err.starts_with("spectra.locate.extensions"), "{err}");
         assert!(parse(&format!("{}, {same_stem}", performance(&[ROW_BANDS_OK, FIELDS, NAME])).replace("\"strategy\": \"same_stem\"", "\"strategy\": \"same_stem\", \"extensions\": [\"csv\"]")).is_ok());
+    }
+
+    /// 以字面的 `.扩展名` 结尾的写法都产生扩展名（打开对话框的文件类型由此生成）；其余不产生
+    #[test]
+    fn extensions_come_from_literal_suffixes() {
+        let of = |include: &[&str]| {
+            let files = Files { include: include.iter().map(|pattern| pattern.to_string()).collect(), exclude: Vec::new() };
+            files.extensions().map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&["*.xlsx", "PEQE.txt", "export-*.dat", "*Data,*.xlsx", "RESULT.XLSX", "a?b.csv"]), ["xlsx", "txt", "dat", "xlsx", "XLSX", "csv"]);
+        assert_eq!(of(&["*", "data*", "*.t?t", "*.", ".txt"]), Vec::<String>::new());
+        // 多个点：最后一个点之后
+        assert_eq!(of(&["*.tar.gz"]), ["gz"]);
+        assert!(of(&[]).is_empty());
+    }
+
+    /// 配置名的首尾空白不算数
+    #[test]
+    fn config_name_is_trimmed() {
+        let full = format!(
+            "{{ \"name\": \" x \", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, {} }}",
+            performance(&[ROW_BANDS_OK, FIELDS, NAME])
+        );
+        assert_eq!(FormatConfig::parse(&full).unwrap().name, "x");
     }
 
     #[test]

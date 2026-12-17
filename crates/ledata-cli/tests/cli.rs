@@ -467,10 +467,10 @@ fn debug_reports_the_stop_of_every_config() {
     let output = cmd().arg(&other).arg("--debug").assert().failure().code(1);
     assert!(stderr_text(&output).contains("[debug] notes：文件名不在任何配置的候选里"));
 
-    // 目录：读出来的（按芯片名）和失败的（按文件名）都报
+    // 目录：读出来的（文件名主干在前，片名不同时一并报）和失败的（按文件名）都报
     let output = cmd().arg(&dir).arg("--debug").assert().success();
     let stderr = stderr_text(&output);
-    assert!(stderr.contains("[debug] 芯片 c3 由 xpqy-rowblocks 读出"), "{stderr}");
+    assert!(stderr.contains("[debug] 20260101 000000,Data,c3 由 xpqy-rowblocks 读出（芯片 c3）"), "{stderr}");
     assert!(stderr.contains("[debug] junk：xpqy-columnbands：停在「读取」："), "{stderr}");
     fs::remove_dir_all(&dir).ok();
 }

@@ -209,3 +209,25 @@ fn no_config_dir_means_builtins_only() {
     assert_eq!(catalog::load().configs.len(), 4);
     fs::remove_dir_all(&work).ok();
 }
+
+/// 以字面的 `.扩展名` 结尾的写法（固定文件名、带片段的通配）也进打开对话框的文件类型；
+/// 配置名的首尾空白不算数（ISSUES #22、#19）
+#[test]
+fn literal_suffixes_count_as_extensions_and_names_are_trimmed() {
+    let work = unique_temp_dir("p2_suffix");
+    let configs = work.join("configs");
+    fs::create_dir(&configs).unwrap();
+    let _turn = use_config_dir(&configs);
+    let narrow = DEMO.replace("\"*.xlsx\"", "\"RESULT-*.dat\"");
+    assert_eq!(FormatConfig::parse(&narrow.replace("\"demo\"", "\" narrow \"")).unwrap().name, "narrow");
+    fs::write(configs.join("narrow.json"), narrow.replace("\"demo\"", "\" narrow \"")).unwrap();
+    // 去掉空白后与上一份重名：照常按重名报
+    fs::write(configs.join("z_again.json"), narrow.replace("\"demo\"", "\"narrow\"")).unwrap();
+
+    let set = catalog::load();
+    assert_eq!(set.configs.iter().map(|config| config.name.as_str()).collect::<Vec<_>>(), ["xpqy-columnbands", "xpqy-rowblocks", "text-tsv", "narrow"]);
+    assert_eq!(set.info()[3].extensions, ["dat"]);
+    assert_eq!(supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv", "dat"]);
+    assert_eq!(set.problems, [Notice::ConfigInvalid { file: "z_again.json".into(), reason: "配置名 \"narrow\" 与另一份用户配置重名".into() }]);
+    fs::remove_dir_all(&work).ok();
+}
