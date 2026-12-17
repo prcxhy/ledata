@@ -172,8 +172,7 @@ fn main() -> ExitCode {
                 Err(reason) => return usage(&format!("配置文件 {file} 不合法：{reason}")),
             };
             if args.path.is_none() {
-                let files = ledata_core::catalog::extensions_of(std::slice::from_ref(&config)).join(" / ");
-                println!("配置 \"{}\" 校验通过（能打开的文件：{files}）", config.name);
+                println!("配置 \"{}\" 校验通过（能打开的文件：{}）", config.name, config.files.include.join(" / "));
                 return ExitCode::SUCCESS;
             }
             vec![config]

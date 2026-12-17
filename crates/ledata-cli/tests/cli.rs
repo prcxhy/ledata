@@ -370,7 +370,13 @@ fn config_file_can_be_checked_and_used_before_install() {
     let path = write_demo_fixture(&work.join("data"), "sample", &["D1"]);
 
     let output = cmd_with(&configs).arg("--config").arg(&file).assert().success();
-    assert_eq!(String::from_utf8(output.get_output().stdout.clone()).unwrap().trim(), "配置 \"demo\" 校验通过（能打开的文件：xlsx）");
+    assert_eq!(String::from_utf8(output.get_output().stdout.clone()).unwrap().trim(), "配置 \"demo\" 校验通过（能打开的文件：*.xlsx）");
+
+    // 文件范围是固定文件名时，提示里照写 include 的写法（不是留空）
+    let fixed = work.join("fixed.json");
+    fs::write(&fixed, DEMO.replace("\"demo\"", "\"fixed\"").replace("\"*.xlsx\"", "\"PEQE.txt\"")).unwrap();
+    let output = cmd_with(&configs).arg("--config").arg(&fixed).assert().success();
+    assert_eq!(String::from_utf8(output.get_output().stdout.clone()).unwrap().trim(), "配置 \"fixed\" 校验通过（能打开的文件：PEQE.txt）");
 
     let output = cmd_with(&configs).arg("--config").arg(&file).arg(&path).assert().success();
     assert_eq!(stdout_json(&output)["formats"], serde_json::json!(["demo"]));
