@@ -204,17 +204,19 @@ fn starter_examples_read_what_the_document_says() {
     let work = unique_temp_dir("skill_examples");
     let config_of = |number: u8| FormatConfig::parse(&example(number).iter().find(|(lang, _)| lang == "json").unwrap().1).unwrap();
 
-    // 示例 1：文本文件、行块、按表头文字定位。样例存成 c1.csv
+    // 示例 1：文本文件、行块、按表头文字定位。样例存成 JV-c1.csv
     let config = config_of(1);
+    // 文件范围是窄的：别的软件导出的 csv 不归这份配置
+    assert!(config.files.matches("JV-c2.csv") && !config.files.matches("notes.csv"), "示例 1 的 files.include 太宽");
     let sample = example(1).iter().find(|(lang, _)| lang == "csv").unwrap().1.clone();
-    let path = work.join("c1.csv");
+    let path = work.join("JV-c1.csv");
     fs::write(&path, sample).unwrap();
     let outcome = parse_file_with(&path, std::slice::from_ref(&config)).unwrap();
     assert_eq!(outcome.warning, None);
-    assert_eq!(outcome.chip.name, "c1");
+    assert_eq!(outcome.chip.name, "JV-c1");
     let devices = &outcome.chip.devices;
     assert_eq!(devices.len(), 8);
-    assert_eq!(devices.iter().flatten().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["1@c1", "2@c1"]);
+    assert_eq!(devices.iter().flatten().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["1@JV-c1", "2@JV-c1"]);
     let first = devices[0].as_ref().unwrap();
     let second = devices[1].as_ref().unwrap();
     assert_eq!(first.u, [0.0, 1.0, 2.0, 3.0]);
@@ -226,7 +228,8 @@ fn starter_examples_read_what_the_document_says() {
 
     // 示例 2：电子表格、行块、按列号定位。表头 + 两个器件块（每块 2 行），块之间空一行
     let config = config_of(2);
-    let path = work.join("sample.xlsx");
+    assert!(config.files.matches("demo-c1.xlsx") && !config.files.matches("其他设备的文件.xlsx"), "示例 2 的 files.include 太宽");
+    let path = work.join("demo-sample.xlsx");
     let mut wb = rust_xlsxwriter::Workbook::new();
     let ws = wb.add_worksheet();
     for (col, text) in ["Device", "V", "I", "J", "P", "L", "EQE"].iter().enumerate() {
@@ -246,7 +249,7 @@ fn starter_examples_read_what_the_document_says() {
     let outcome = parse_file_with(&path, std::slice::from_ref(&config)).unwrap();
     let devices = &outcome.chip.devices;
     assert_eq!(devices.len(), 4);
-    assert_eq!(devices.iter().flatten().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["T1@sample", "T2@sample"]);
+    assert_eq!(devices.iter().flatten().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["T1@demo-sample", "T2@demo-sample"]);
     assert_eq!(devices[1].as_ref().unwrap().u, [1.0, 2.0]);
     fs::remove_dir_all(&work).ok();
 }
