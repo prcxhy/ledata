@@ -76,6 +76,10 @@ pub enum Stop {
     VariantInvalid(String),
     /// 文件名主干切不出芯片名那一段
     ChipNamePartMissing { separator: String, index: usize },
+    /// 片名取自目录名，但取不到那个目录（文件在盘符根目录下，或往上不够那么多级）
+    ChipDirMissing { up: usize },
+    /// 目录名切不出芯片名那一段
+    DirNamePartMissing { separator: String, index: usize, up: usize },
     /// 表头之后没有数据行；`header` 为 None 是表头的偏移与行数加起来溢出
     HeaderBeyondGrid { header: Option<usize>, height: usize },
     /// 数据区里没有切出器件块
@@ -90,6 +94,8 @@ pub enum Stop {
     NameTooShort { text: String, chars: usize },
     /// 配置用网格名作器件名，但网格没有名字
     GridUnnamed,
+    /// 器件名取自目录名，但取不到那个目录
+    NameDirMissing { up: usize },
     /// 器件没有来源文本，也没有可用的命名模板（配置校验已拦下，走不到）
     FallbackMissing,
     /// 编号取剩余文字的第几个字符，那个字符不是数字
@@ -114,12 +120,13 @@ impl Stop {
             Stop::Unreadable(_) => Stage::Read,
             Stop::GridMissing { .. } => Stage::Grid,
             Stop::MatchRejected(_) | Stop::VariantInvalid(_) => Stage::Match,
-            Stop::ChipNamePartMissing { .. } => Stage::ChipName,
+            Stop::ChipNamePartMissing { .. } | Stop::ChipDirMissing { .. } | Stop::DirNamePartMissing { .. } => Stage::ChipName,
             Stop::HeaderBeyondGrid { .. } | Stop::NoBlocks { .. } | Stop::LayoutIncomplete => Stage::Layout,
             Stop::NameCellNotText { .. }
             | Stop::NamePrefixMissing { .. }
             | Stop::NameTooShort { .. }
             | Stop::GridUnnamed
+            | Stop::NameDirMissing { .. }
             | Stop::FallbackMissing => Stage::DeviceName,
             Stop::SiteCharNotDigit { .. } | Stop::SiteNotNumber { .. } | Stop::SiteZero { .. } => Stage::SiteNumber,
             Stop::FieldHeaderMissing { .. } | Stop::FieldBeyondGrid { .. } => Stage::Fields,
@@ -134,6 +141,11 @@ impl Stop {
     }
 }
 
+/// `up` 级目录的说给人听的名字：0 是所在目录
+fn dir_level(up: usize) -> String {
+    if up == 0 { "所在目录".to_string() } else { format!("上 {up} 级目录") }
+}
+
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -142,6 +154,12 @@ impl fmt::Display for Stop {
             Stop::MatchRejected(reason) | Stop::VariantInvalid(reason) => write!(f, "{reason}"),
             Stop::ChipNamePartMissing { separator, index } => {
                 write!(f, "文件名主干按 \"{separator}\" 切不出第 {} 段", index + 1)
+            }
+            Stop::ChipDirMissing { up } | Stop::NameDirMissing { up } => {
+                write!(f, "取不到数据文件{}的名字（文件在盘符根目录下，或往上不够那么多级）", dir_level(*up))
+            }
+            Stop::DirNamePartMissing { separator, index, up } => {
+                write!(f, "{}按 \"{separator}\" 切不出第 {} 段", dir_level(*up), index + 1)
             }
             Stop::HeaderBeyondGrid { header: Some(header), height } => {
                 write!(f, "表头之后没有数据行（表头 {header} 行，表格只有 {height} 行）")
@@ -178,6 +196,8 @@ pub enum Notice {
     SpectraMismatch(String),
     /// 器件多于配置的槽位数，多出的已跳过
     SlotsOverflow { count: usize },
+    /// 同一次打开里不同的片子叫同一个名字（片名取自文件名的片子不合并）
+    ChipNameDuplicate { name: String, count: usize },
     /// 配置目录里的一份配置有错，已忽略；`file` 是文件名
     ConfigInvalid { file: String, reason: String },
 }
@@ -187,6 +207,7 @@ impl Notice {
         match self {
             Notice::SpectraMissing(_) | Notice::SpectraUnreadable(_) | Notice::SpectraMismatch(_) => Stage::Spectra,
             Notice::SlotsOverflow { .. } => Stage::Slots,
+            Notice::ChipNameDuplicate { .. } => Stage::ChipName,
             Notice::ConfigInvalid { .. } => Stage::Config,
         }
     }
@@ -198,6 +219,7 @@ impl Notice {
                 format!("{stem} {text}")
             }
             Notice::SlotsOverflow { count } => format!("{stem} 配置槽位数不足，多余数据已跳过（{count} 个器件）"),
+            Notice::ChipNameDuplicate { name, count } => format!("有 {count} 个片子都叫 \"{name}\"：是不同的片子，没有合并"),
             Notice::ConfigInvalid { file, reason } => format!("配置文件 {file} 有错，已忽略：{reason}"),
         }
     }
@@ -237,6 +259,9 @@ mod tests {
             Stop::FieldBeyondGrid { column: 7, width: 7 },
             Stop::SpectraSetupInvalid,
             Stop::DuplicateSite { site: 2 },
+            Stop::ChipDirMissing { up: 1 },
+            Stop::DirNamePartMissing { separator: "-".into(), index: 0, up: 2 },
+            Stop::NameDirMissing { up: 0 },
         ];
         for stop in &stops {
             assert!(!stop.to_string().is_empty(), "{stop:?}");
@@ -245,6 +270,7 @@ mod tests {
             Stage::Read, Stage::Grid, Stage::Match, Stage::Match, Stage::ChipName, Stage::Layout, Stage::Layout, Stage::Layout,
             Stage::Layout, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName,
             Stage::SiteNumber, Stage::SiteNumber, Stage::SiteNumber, Stage::Fields, Stage::Fields, Stage::Spectra, Stage::Slots,
+            Stage::ChipName, Stage::ChipName, Stage::DeviceName,
         ]);
         // 只有编号重复是致命的
         assert_eq!(stops.iter().filter(|stop| stop.is_fatal()).count(), 1);
@@ -252,6 +278,9 @@ mod tests {
         // 行、列、网格的序号从 1 起说给用户听
         assert_eq!(Stop::GridMissing { index: 2, total: 1 }.to_string(), "配置要的第 3 个网格不存在（文件里共 1 个）");
         assert_eq!(Stop::FieldBeyondGrid { column: 7, width: 7 }.to_string(), "字段在第 8 列，超出网格宽度（7 列）");
+        assert_eq!(Stop::ChipDirMissing { up: 1 }.to_string(), "取不到数据文件上 1 级目录的名字（文件在盘符根目录下，或往上不够那么多级）");
+        assert_eq!(Stop::NameDirMissing { up: 0 }.to_string(), "取不到数据文件所在目录的名字（文件在盘符根目录下，或往上不够那么多级）");
+        assert_eq!(Stop::DirNamePartMissing { separator: "-".into(), index: 1, up: 0 }.to_string(), "所在目录按 \"-\" 切不出第 2 段");
     }
 
     /// 提示的文案与各自 `format!` 的旧写法逐字相同
@@ -265,6 +294,9 @@ mod tests {
         assert_eq!(Notice::SpectraUnreadable("光谱文件无法解码".into()).text("c1"), "c1 光谱文件无法解码");
         assert_eq!(Notice::SpectraMismatch("光谱文件不匹配".into()).text("c1"), "c1 光谱文件不匹配");
         assert_eq!(Notice::SlotsOverflow { count: 1 }.stage(), Stage::Slots);
+        let duplicate = Notice::ChipNameDuplicate { name: "PEQE".into(), count: 3 };
+        assert_eq!(duplicate.stage(), Stage::ChipName);
+        assert_eq!(render(&[duplicate], "x").as_deref(), Some("有 3 个片子都叫 \"PEQE\"：是不同的片子，没有合并"));
         assert_eq!(Notice::ConfigInvalid { file: "a.json".into(), reason: "未知字段 foo".into() }.text("c1"), "配置文件 a.json 有错，已忽略：未知字段 foo");
         assert_eq!(Notice::ConfigInvalid { file: "a.json".into(), reason: String::new() }.stage(), Stage::Config);
     }

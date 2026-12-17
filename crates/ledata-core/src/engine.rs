@@ -28,6 +28,9 @@ pub struct FileContext<'a> {
     pub stem: String,
     /// 所在目录的全部条目，光谱文件在这里定位
     pub dir: &'a [DirEntry],
+    /// 目录解析时，数据文件在打开的目录下的深度（0 = 就在打开的目录里）。
+    /// 只交给 `files.depth` 不小于它的配置
+    pub depth: usize,
 }
 
 /// 引擎内部"这份配置不适用"的信号：停在哪一步、为什么
@@ -71,6 +74,30 @@ pub fn stem_of(file_name: &str) -> String {
     Path::new(file_name).file_stem().and_then(|s| s.to_str()).map(str::to_string).unwrap_or_else(|| file_name.to_string())
 }
 
+/// 入座前的器件：性能数据已读入，可能带槽位号
+#[derive(Debug, Clone)]
+pub struct DraftDevice {
+    pub device: DeviceData,
+    pub site: Option<usize>,
+}
+
+/// 片子以目录为单位时（片名取自目录名）：那个目录，和这次读到的入座前的器件。
+/// 目录解析时，落在同一个目录下（或目录名里取出同一段）的数据文件合成一片：器件拼到一起再入座
+#[derive(Debug)]
+pub struct ChipGroup {
+    pub name: String,
+    /// 片子对应的目录：片名取自目录名时是那个目录；取自目录名的一段时，是装着这些目录的上一级目录。
+    /// 合成一片按它认（同一个目录），不按片名的文字认
+    pub dir: PathBuf,
+    /// 数据文件自己的路径：合成一片时按它排序
+    pub path: PathBuf,
+    pub drafts: Vec<DraftDevice>,
+    pub slots: DeviceSlots,
+    pub empty_filter: EmptyFilter,
+    /// 入座之前的提示连成的一句话（例如光谱缺失）；入座的提示等合成之后再给
+    pub warning: Option<String>,
+}
+
 /// 一次成功的解析
 #[derive(Debug)]
 pub struct Parsed {
@@ -78,7 +105,10 @@ pub struct Parsed {
     pub config: String,
     /// 轮到这份配置之前，别的配置各停在哪一步
     pub attempts: Vec<Attempt>,
+    /// 这一个文件自己成一片时的结果（片名取自目录名时，目录解析可能把它和同目录的文件合成一片）
     pub chip: Chip,
+    /// 片名取自目录名时有值
+    pub group: Option<ChipGroup>,
     /// `notices` 连成的一句话（按顺序用"；"连接），没有提示时为 None
     pub warning: Option<String>,
     pub notices: Vec<Notice>,
@@ -90,7 +120,10 @@ pub struct Parsed {
 /// 都不成功时返回每份配置各停在哪一步；其中有"数据有问题"的（例如器件编号重复），
 /// 原因比"不适用"更有用，作为失败原因带回
 pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, ParseError> {
-    let mut applicable: Vec<&FormatConfig> = configs.iter().filter(|c| c.files.matches(&ctx.file_name)).collect();
+    let mut applicable: Vec<&FormatConfig> = configs
+        .iter()
+        .filter(|config| config.files.matches(&ctx.file_name) && config.files.depth >= ctx.depth)
+        .collect();
     applicable.sort_by_key(|config| std::cmp::Reverse(config.priority));
     // 同一种读取器的结果只读一次；读不出的换下一份配置再试（读取器可能不同）
     let mut cache: Vec<(FileReader, Result<Vec<Grid>, String>)> = Vec::new();
@@ -154,7 +187,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     let head = grids.get(head).ok_or(Stop::GridMissing { index: head, total: grids.len() })?;
     cfg.matcher.check(head).map_err(Stop::MatchRejected)?;
     let cfg = &cfg.resolve(head).map_err(Stop::VariantInvalid)?;
-    let chip_name = chip_name(&cfg.chip_name, &ctx.stem)?;
+    let chip_name = chip_name(&cfg.chip_name, ctx)?;
     let is_vis = cfg.device_kind == DeviceKind::Visible;
     let perf = &cfg.performance;
 
@@ -216,6 +249,12 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
             ),
             // 器件所在网格的名字（例如 sheet 名）
             NameSource::OwnGridName => Some(perf_grids[block.grid].name.clone().ok_or(Stop::GridUnnamed)?),
+            // 数据文件所在（或上 up 级）目录的名字、数据文件自己的名字：之后照常去前缀、取编号
+            NameSource::DirName => {
+                let up = name_spec.up.unwrap_or(0);
+                Some(dir_name_of(ctx.path, up).ok_or(Stop::NameDirMissing { up })?)
+            }
+            NameSource::FileStem => Some(ctx.stem.clone()),
             NameSource::PairedGridName => match paired_grids.get(index) {
                 Some(grid) => Some(grid.name.clone().ok_or(Stop::GridUnnamed)?),
                 None => None,
@@ -296,27 +335,71 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     }
 
     // 空器件过滤必须在电压截断之前（与旧实现一致）
-    let keep = |draft: &Draft| match cfg.empty_filter {
+    let kept = |draft: &Draft| match cfg.empty_filter {
         EmptyFilter::FilterNoValidPoint => draft.device.u.iter().zip(draft.device.luminance.iter()).any(|(u, l)| *u > 0.0 && *l > 0.0),
         EmptyFilter::AbsentByLayout => true,
     };
     // 有保留下来的器件没拿到光谱：提示一声（对照表 D13）。被空器件过滤掉的不算
     if let Spectra::PerGrid { spec, .. } = &spectra {
-        if drafts.iter().any(|draft| keep(draft) && !draft.has_spectra) {
+        if drafts.iter().any(|draft| kept(draft) && !draft.has_spectra) {
             notices = vec![Notice::SpectraMissing(spec.missing_text().to_string())];
         }
     }
+    let drafts: Vec<DraftDevice> = drafts.into_iter().map(|draft| DraftDevice { device: draft.device, site: draft.site }).collect();
+
+    // 片名取自目录名：那个目录就是片子。目录解析时同一个目录的文件要合成一片，把入座前的器件清单带出去。
+    // 入座的提示留到合成之后再给，所以这里记的是入座之前的提示
+    let group = match cfg.chip_name.dir_up() {
+        Some(up) => {
+            let mut dir = dir_path_of(ctx.path, up).ok_or(Stop::ChipDirMissing { up })?;
+            // 目录名切段时，片子是"装着这些目录的上一级目录"里取出同一段的那一组
+            if matches!(cfg.chip_name, ChipName::DirNameParts { .. }) {
+                dir = dir.parent().map(Path::to_path_buf).ok_or(Stop::ChipDirMissing { up: up + 1 })?;
+            }
+            Some(ChipGroup {
+                name: chip_name.clone(),
+                dir,
+                path: ctx.path.to_path_buf(),
+                drafts: drafts.clone(),
+                slots: cfg.device_slots.clone(),
+                empty_filter: cfg.empty_filter,
+                warning: status::render(&notices, &ctx.stem),
+            })
+        }
+        None => None,
+    };
+    let devices = place(&cfg.device_slots, cfg.empty_filter, drafts, &mut notices)?;
+    Ok(Parsed {
+        config: cfg.name.clone(),
+        attempts: Vec::new(),
+        chip: Chip { name: chip_name, devices },
+        group,
+        warning: status::render(&notices, &ctx.stem),
+        notices,
+        spectra_files: spectra_file.into_iter().collect(),
+    })
+}
+
+/// 器件入座：先按 empty_filter 去掉空器件，再按槽位映射放进槽位，最后截断无效电压并汇总。
+/// 槽位数放不下而有器件被跳过时记一条提示。
+/// 一个文件自己成一片、同一个目录的文件合成一片，走的都是这一段
+pub fn place(slots: &DeviceSlots, empty_filter: EmptyFilter, drafts: Vec<DraftDevice>, notices: &mut Vec<Notice>) -> Result<Vec<Option<DeviceData>>, Stop> {
+    // 空器件过滤必须在电压截断之前（与旧实现一致）
+    let kept = |draft: &DraftDevice| match empty_filter {
+        EmptyFilter::FilterNoValidPoint => draft.device.u.iter().zip(draft.device.luminance.iter()).any(|(u, l)| *u > 0.0 && *l > 0.0),
+        EmptyFilter::AbsentByLayout => true,
+    };
     let sites: Vec<Option<usize>> = drafts.iter().map(|draft| draft.site).collect();
-    let found: Vec<Option<DeviceData>> = drafts.into_iter().map(|draft| keep(&draft).then_some(draft.device)).collect();
+    let found: Vec<Option<DeviceData>> = drafts.into_iter().map(|draft| kept(&draft).then_some(draft.device)).collect();
 
     // 槽位数：配置给定的数字（片子上就那么多槽位），或性能数据的块数。不够数的槽位留空
-    let count = match cfg.device_slots.count {
+    let count = match slots.count {
         Count::Number(n) => n,
         Count::DeriveBlocks => found.len(),
     };
     // 配置的槽位数放不下的器件：跳过，最后提示一声
     let mut overflow = 0usize;
-    let mut devices: Vec<Option<DeviceData>> = match cfg.device_slots.mapping {
+    let mut devices: Vec<Option<DeviceData>> = match slots.mapping {
         Mapping::Order => {
             overflow = found.len().saturating_sub(count);
             let mut devices = found;
@@ -351,14 +434,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     if overflow > 0 {
         notices.push(Notice::SlotsOverflow { count: overflow });
     }
-    Ok(Parsed {
-        config: cfg.name.clone(),
-        attempts: Vec::new(),
-        chip: Chip { name: chip_name, devices },
-        warning: status::render(&notices, &ctx.stem),
-        notices,
-        spectra_files: spectra_file.into_iter().collect(),
-    })
+    Ok(devices)
 }
 
 /// 横向记录的网格转成"记录沿行"；其余原样借用
@@ -504,15 +580,40 @@ fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &Performan
     Ok(())
 }
 
-fn chip_name(spec: &ChipName, stem: &str) -> Result<String, NotApplicable> {
+fn chip_name(spec: &ChipName, ctx: &FileContext) -> Result<String, NotApplicable> {
     match spec {
-        ChipName::FileStem => Ok(stem.to_string()),
-        ChipName::FilenameParts { separator, index } => stem
+        ChipName::FileStem => Ok(ctx.stem.clone()),
+        ChipName::FilenameParts { separator, index } => ctx
+            .stem
             .split(separator.as_str())
             .nth(*index)
             .map(str::to_string)
             .ok_or(Stop::ChipNamePartMissing { separator: separator.clone(), index: *index }),
+        ChipName::DirName { up } => dir_name_of(ctx.path, *up).ok_or(Stop::ChipDirMissing { up: *up }),
+        ChipName::DirNameParts { separator, index, up } => dir_name_of(ctx.path, *up)
+            .ok_or(Stop::ChipDirMissing { up: *up })?
+            .split(separator.as_str())
+            .nth(*index)
+            .map(str::to_string)
+            .ok_or(Stop::DirNamePartMissing { separator: separator.clone(), index: *index, up: *up }),
     }
+}
+
+/// 数据文件上 `up` 级目录的路径（0 = 所在目录）。
+/// 相对路径没带目录时先取绝对路径——目录就是当前目录
+fn dir_path_of(path: &Path, up: usize) -> Option<PathBuf> {
+    let absolute = if path.parent().is_some_and(|parent| !parent.as_os_str().is_empty()) { None } else { std::fs::canonicalize(path).ok() };
+    let base = absolute.as_deref().unwrap_or(path);
+    let mut dir = base.parent()?;
+    for _ in 0..up {
+        dir = dir.parent()?;
+    }
+    Some(dir.to_path_buf())
+}
+
+/// 数据文件上 `up` 级目录的名字
+fn dir_name_of(path: &Path, up: usize) -> Option<String> {
+    dir_path_of(path, up)?.file_name().map(|name| name.to_string_lossy().into_owned())
 }
 
 /// 器件名的来源文本按配置去前缀 / 去字符，却去不掉（对照表 D5、D6）

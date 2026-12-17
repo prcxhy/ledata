@@ -49,7 +49,7 @@ fn parse_full(path: &Path, configs: &[FormatConfig]) -> Result<Parsed, ParseErro
         .collect();
     dir.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let ctx = FileContext { path, file_name: file_name.clone(), stem: engine::stem_of(&file_name), dir: &dir };
+    let ctx = FileContext { path, file_name: file_name.clone(), stem: engine::stem_of(&file_name), dir: &dir, depth: 0 };
     engine::parse(&ctx, configs)
 }
 

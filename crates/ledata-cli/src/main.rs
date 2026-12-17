@@ -217,8 +217,13 @@ fn main() -> ExitCode {
             Ok(outcome) => {
                 if args.debug {
                     for (chip, matched) in outcome.chips.iter().zip(&outcome.matched) {
-                        // 片名与文件名主干不同时一并报，Agent 才对得上是哪个文件
-                        let chip_note = if chip.name == matched.stem { String::new() } else { format!("（芯片 {}）", chip.name) };
+                        // 片名与文件名主干不同时、或片子由同一个目录的几个文件合成时，括号里说明，Agent 才对得上是哪个文件
+                        let chip_note = match (chip.name == matched.stem, matched.merged > 1) {
+                            (true, false) => String::new(),
+                            (false, false) => format!("（芯片 {}）", chip.name),
+                            (false, true) => format!("（芯片 {}，由 {} 个文件合成）", chip.name, matched.merged),
+                            (true, true) => format!("（由 {} 个文件合成）", matched.merged),
+                        };
                         eprintln!("[debug] {} 由 {} 读出{chip_note}", matched.stem, matched.config);
                         for attempt in &matched.attempts {
                             eprintln!("[debug] \t{attempt}");

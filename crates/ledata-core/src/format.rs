@@ -152,6 +152,30 @@ pub enum ChipName {
     #[default]
     FileStem,
     FilenameParts { separator: String, index: usize },
+    /// 数据文件上 `up` 级目录的名字（`up` 默认 0，即所在目录）。那个目录就是片子：
+    /// 目录解析时落在同一个目录下的数据文件合成一片
+    DirName {
+        #[serde(default)]
+        up: usize,
+    },
+    /// 所在目录（或上 `up` 级目录）的名字按 `separator` 切，取第 `index` 段。
+    /// 同一个目录下取出同一段的文件合成一片
+    DirNameParts {
+        separator: String,
+        index: usize,
+        #[serde(default)]
+        up: usize,
+    },
+}
+
+impl ChipName {
+    /// 片名取自目录名时：那是数据文件上第几级目录
+    pub fn dir_up(&self) -> Option<usize> {
+        match self {
+            ChipName::DirName { up } | ChipName::DirNameParts { up, .. } => Some(*up),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -306,6 +330,10 @@ pub enum NameSource {
     PairedGridName,
     /// 器件所在网格自己的名字（例如 sheet 名）
     OwnGridName,
+    /// 数据文件所在目录的名字（上级目录用 `DeviceName.up` 指定）
+    DirName,
+    /// 数据文件自己的名字（主干，不含目录和扩展名）
+    FileStem,
     /// 不取数据，直接套模板（可用 {tag}、{chip}）
     Constant,
 }
@@ -320,6 +348,9 @@ pub struct DeviceName {
     pub template: String,
     /// 来源拿不到文本时的模板。目前只有一种情况：`paired_grid_name` 没有配对的光谱网格
     pub fallback: Option<String>,
+    /// `source = dir_name` 时：数据文件上 `up` 级目录（默认 0，即所在目录）
+    #[serde(default)]
+    pub up: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -715,6 +746,10 @@ pub struct Files {
     /// 从 include 里再排除的文件名通配：附属文件（例如独立的光谱文件）不当作主数据文件
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// 打开文件夹时连子目录一起找，几层就是几层（默认 0：只看打开的这一层）。
+    /// 子目录里比这更深的数据文件不归这份配置
+    #[serde(default)]
+    pub depth: usize,
 }
 
 impl Files {
@@ -923,6 +958,9 @@ impl FormatConfig {
         if name.source == NameSource::Constant && (name.strip_prefix.is_some() || name.strip_chars.is_some()) {
             return Err("performance.device_name：source = constant 不取数据，用不到 strip_prefix / strip_chars".into());
         }
+        if name.up.is_some() && name.source != NameSource::DirName {
+            return Err("performance.device_name.up：只有 source = dir_name 用得到 up（取哪一级目录的名字）".into());
+        }
         if name.source == NameSource::PairedGridName && !same_file {
             return Err("performance.device_name.source：paired_grid_name 需要 spectra.container 为 same_file_grids（名字取自同文件里与器件配对的光谱网格）".into());
         }
@@ -1090,6 +1128,16 @@ mod tests {
         assert!(err.starts_with("performance.device_name"), "{err}");
     }
 
+    /// `up` 只给 dir_name 用：取数据文件上第几级目录的名字
+    #[test]
+    fn device_name_up_is_only_for_dir_name() {
+        let name = "\"device_name\": { \"source\": \"dir_name\", \"up\": 1, \"template\": \"{text}@{chip}\" }";
+        assert_eq!(parse(&performance(&[ROW_BANDS_OK, FIELDS, name])).unwrap().performance.device_name.up, Some(1));
+        let stray = "\"device_name\": { \"source\": \"file_stem\", \"up\": 1, \"template\": \"{text}@{chip}\" }";
+        let err = parse(&performance(&[ROW_BANDS_OK, FIELDS, stray])).unwrap_err();
+        assert!(err.starts_with("performance.device_name.up"), "{err}");
+    }
+
     #[test]
     fn site_mapping_needs_site_numbers() {
         let slots = "\"device_slots\": { \"count\": 4, \"mapping\": \"site_minus_1\", \"tags\": \"letters\" }";
@@ -1227,7 +1275,7 @@ mod tests {
     #[test]
     fn extensions_come_from_literal_suffixes() {
         let of = |include: &[&str]| {
-            let files = Files { include: include.iter().map(|pattern| pattern.to_string()).collect(), exclude: Vec::new() };
+            let files = Files { include: include.iter().map(|pattern| pattern.to_string()).collect(), exclude: Vec::new(), depth: 0 };
             files.extensions().map(str::to_string).collect::<Vec<_>>()
         };
         assert_eq!(of(&["*.xlsx", "PEQE.txt", "export-*.dat", "*Data,*.xlsx", "RESULT.XLSX", "a?b.csv"]), ["xlsx", "txt", "dat", "xlsx", "XLSX", "csv"]);

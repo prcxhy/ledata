@@ -61,6 +61,7 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 
 - 哪几列是电压 / 电流密度 / 亮度 / EQE，各自的**单位**；
 - 器件怎么排、怎么命名、怎么编号（编号从 0 还是从 1 起）；片子的名字从哪来；
+- 数据文件在目录里怎么放：一个器件一个子目录？有没有玻片一级的目录？子目录名有没有共用标识？用户平时打开哪一层；
 - 有没有光谱、在哪个文件、哪个 sheet。
 
 单位要特别当心。LEData 的口径是电压 V、电流密度 mA/cm²、亮度 cd/m²、EQE %；样例的单位与此不同时用 `unit_scale` 换算（见"配置规范"的 `performance`）。**EQE 要问清是百分数还是小数**（`5.9` 还是 `0.059`），电流密度要问清是 mA/cm² 还是 A/cm²——这两种最常见。系数写错不报错、数值整体差一个倍数，所以要问，不要看数值的大小去猜。
@@ -72,11 +73,11 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 按下面的顺序定，每一步只依赖前面各步的结论（字段含义见"配置规范"）：
 
 1. **读取器与编码**：电子表格（xlsx / xls / xlsm / xlsb / ods）用 `spreadsheet`；文本文件用 `text`，定分列符、编码。
-2. **文件范围**：`files.include` 只匹配这种格式的文件——写固定的文件名（如 `PEQE.txt`），或带这种格式独有片段的通配（如 `*Data,*.xlsx`、`*-PEQE.txt`）。**不要写 `*.txt`、`*.csv` 这类宽通配**：内置的文本参考格式也认 `*.txt`，别的软件也常导出 txt / csv。宽通配的配置会去试每一个文本文件：读不出来的刷一屏报错；"读得出来"的更糟——别的格式的数据被按错误的列读出来，一个错都不报。用户的文件要改名才分得开时，和用户约定一个固定的片段（如 `器件2-PEQE.txt`），include 写 `*-PEQE.txt`。
-3. **芯片名**：`chip_name`。
+2. **文件范围**：`files.include` 只匹配这种格式的文件——写固定的文件名（如 `PEQE.txt`），或带这种格式独有片段的通配（如 `*Data,*.xlsx`、`*-PEQE.txt`）。**不要写 `*.txt`、`*.csv` 这类宽通配**：内置的文本参考格式也认 `*.txt`，别的软件也常导出 txt / csv。宽通配的配置会去试每一个文本文件：读不出来的刷一屏报错；"读得出来"的更糟——别的格式的数据被按错误的列读出来，一个错都不报。用户的文件要改名才分得开时，和用户约定一个固定的片段（如 `器件2-PEQE.txt`），include 写 `*-PEQE.txt`。数据文件在子目录里时，`files.depth` 写要往下找的层数（默认只看打开的这一层）。
+3. **芯片名**：`chip_name`。文件名分不清片子（例如都叫 `PEQE.txt`）而目录名能分清时，取自目录名——见"配置规范"里"片子的单位"和几种常见的数据组织。
 4. **记录方向与块布局**：`record_axis` → `layout` → `header` → `data` 规则。
 5. **四个字段**：`fields`；单位与 LEData 口径不同的，写 `unit_scale`（EQE 是小数、电流密度是 A/cm² 这类情况）。
-6. **器件名与编号**：`device_name`、`site_number`。
+6. **器件名与编号**：`device_name`、`site_number`（来源可以是表格里的内容、目录名或文件名主干）。
 7. **槽位**：`device_slots`。
 8. **光谱**：`spectra`。
 9. **附加规则**：`match`（见下一行）、`variants`、`empty_filter`、`transforms`。
@@ -156,6 +157,7 @@ c1 表格的格式不受支持
 | --- | --- |
 | `include` | 文件名通配数组（不分大小写；`*` 任意长度、`?` 单个字符），如 `["PEQE.txt"]`、`["*Data,*.xlsx"]`、`["my-device-*.csv"]`。只匹配这种格式的文件，不要写 `*.txt`、`*.csv`（见"适配流程"③） |
 | `exclude` | 可选。从 include 里再排除的通配。独立的光谱文件要写在这里，否则会被当成主数据文件去解析。注意它只管这份配置：别的配置（包括内置的）照样会去试那些文件 |
+| `depth` | 可选，默认 0。打开文件夹时连子目录一起找，写几层就找几层（1 = 连下一层的子目录）。默认只看打开的这一层，和内置配置一样；用户的目录是"一层目录下放各器件的数据文件"这类结构时才写 |
 
 `include` 里以字面 `.扩展名` 结尾的写法（`*.txt`、`PEQE.txt`、`export-*.dat`、`*Data,*.xlsx`）决定这种格式能打开的扩展名；App"打开文件"对话框的文件类型由所有可用配置的扩展名汇总而来。`*`、`data*`、`*.t?t` 这类结尾不是字面扩展名的写法不产生扩展名，对话框里选不到那种文件。
 
@@ -198,6 +200,21 @@ c1 表格的格式不受支持
 
 - `{ "source": "file_stem" }`（默认）：文件名主干（不含目录和扩展名）。
 - `{ "source": "filename_parts", "separator": ",", "index": 2 }`：文件名主干按 `separator` 切，取第 `index` 段。
+- `{ "source": "dir_name", "up": 1 }`：数据文件上 `up` 级目录的名字（`up` 默认 0，即所在目录）。
+- `{ "source": "dir_name_parts", "separator": "-", "index": 0, "up": 0 }`：上 `up` 级目录的名字按 `separator` 切，取第 `index` 段。
+
+**片子的单位**：片名取自文件名（前两种）时，一个数据文件是一片。片名取自目录名（后两种）时，**那个目录就是片子**——打开文件夹时，落在同一个目录下的数据文件合成一片（各文件的器件合到一起再入座；目录名切段时，同一个目录下取出同一段的合成一片）。按路径认目录，不按名字认：两个批次下各有一个同名的器件目录，是两片。
+
+几种常见的数据组织：
+
+| 用户的目录 | 配置要点 | 结果 |
+| --- | --- | --- |
+| 器件点目录直接放在一起：`数据\2\PEQE.txt`、`数据\2-2\PEQE.txt` | `depth: 1`；`chip_name: dir_name`；器件名用 `{tag}@{chip}` | 每个器件点一片，片名是目录名 |
+| 加了一级玻片目录：`Wafer-1\2\PEQE.txt`、`Wafer-1\2-2\PEQE.txt` | `depth: 1`；`chip_name: dir_name`（`up: 1`）；`device_name.source: dir_name`、模板 `{text}@{chip}` | 一片 `Wafer-1`，器件名取器件点目录名；只打开其中一个器件点目录时，是同一片里的一个器件 |
+| 器件点目录名共用标识：`W1-D1\PEQE.txt`、`W1-D2\PEQE.txt` | `depth: 1`；`chip_name: dir_name_parts`（`-` 第 0 段）；`device_name.source: dir_name` | 按标识合成一片，器件名是完整目录名 |
+| 一个目录里平铺几个文件：`Wafer-1\D1.txt`、`Wafer-1\D2.txt` | 不用递归；`chip_name: dir_name`；`device_name.source: file_stem` | 一片 `Wafer-1`，器件名取文件名主干 |
+
+用"打开文件"打开单个数据文件时只用到名字这一半：片名、器件名取自它所在的目录，不涉及递归与合成。
 
 ### `device_kind`
 
@@ -271,6 +288,7 @@ c1 表格的格式不受支持
 | `strip_prefix` / `strip_chars` | 可选，二选一：去掉来源文本开头的这段文字，或去掉开头 n 个字符。剩下的文字是 `{text}` |
 | `template` | 必填。占位符 `{text}`（处理后的来源文本）、`{tag}`（槽位标签）、`{chip}`（芯片名） |
 | `fallback` | 只有 `paired_grid_name` 用得到：该器件没有配对的光谱网格时的模板 |
+| `up` | 只有 `dir_name` 用得到：取数据文件上 `up` 级目录的名字（默认 0，即所在目录） |
 
 `source` 的取值：
 
@@ -279,7 +297,11 @@ c1 表格的格式不受支持
 | `block_first_cell` | 器件块第一行数据的首格（必须是文本） |
 | `own_grid_name` | 器件所在网格的名字（sheet 名 / 节标题）——每网格一个器件时用 |
 | `paired_grid_name` | 与器件按序配对的光谱网格的名字（需要 `spectra.container` 是 `same_file_grids`，并给出 `fallback`） |
+| `dir_name` | 数据文件所在目录的名字（`{ "source": "dir_name", "up": 1, … }` 取上一级目录）——一个目录一个器件时用 |
+| `file_stem` | 数据文件自己的名字（主干）——一个目录里平铺几个文件、一个文件一个器件时用 |
 | `constant` | 不取数据，直接套模板（可用 `{tag}`、`{chip}`） |
+
+`dir_name`、`file_stem` 和其他来源一样，可以配 `strip_prefix` / `strip_chars`，再由 `site_number` 从剩下的文字里取编号（例如目录名 `D3` 去掉 `D` 得到 3，按号入座）。
 
 **`site_number`**——器件编号，决定器件落在哪个槽位（配合 `device_slots.mapping`）：
 
@@ -398,6 +420,7 @@ c1 表格的格式不受支持
 | `performance.grid` | `layout = per_grid` 必须配 `grid.select = all`，反之亦然 |
 | `performance.device_name` | `strip_prefix` 与 `strip_chars` 只能指定其中一个 |
 | `performance.device_name` | `source = constant` 用不到 `strip_prefix` / `strip_chars` |
+| `performance.device_name.up` | 只有 `source = dir_name` 用得到 |
 | `performance.device_name.template` | 占位符只能是 `{text}`、`{tag}`、`{chip}` |
 | `performance.device_name.source` | `paired_grid_name` 需要 `spectra.container` 为 `same_file_grids` |
 | `performance.device_name.fallback` | `source = paired_grid_name` 时必须给出；其他来源不能给 |
@@ -639,9 +662,8 @@ D2,3.0,0.25,2.5,3.5
 - **按正则分节 / 分隔**：器件块之间只认"首格为空"的行（以及重复的表头行）。
 - **每个器件一个 sheet、光谱又在同文件的其他 sheet**：`per_grid` 布局不能配 `same_file_grids`。
 - **光谱文件是电子表格**：独立的光谱文件只支持文本。
-- **跨文件聚合成一个片子**：一个主数据文件 = 一个片子，其他文件只能作为它的光谱。
 - **一个器件的光谱分成多个文件**（例如每个电压一个文件）：独立的光谱文件只认"一个片子一个文件"，没有"多个文件拼成一张表"。遇到这种数据如实告诉用户：性能数据可以适配，光谱暂时读不了。
-- **按目录找数据、用目录名做名字**：打开文件夹只看这一层的数据文件，不进子目录；片子名只能取自数据文件自己的文件名（主干或主干切段），器件名只能取自表格里的内容。每个器件一个子目录、文件名又都相同时，只能一次打开一个器件目录（片子和器件的名字都一样，分不清）；想在一张图里比较几个器件，要让用户把数据文件复制到同一个目录、改成不同的文件名。不要替用户移动或改名原始数据，先说明再由用户决定。
+- **移动或改名用户的原始数据**：不要替用户做。目录组织和片名对不上时（例如每个器件一个子目录、片名却只能取自文件名），先说明几种写法，由用户决定要不要调整目录。
 - **多行合并的表头**：按表头文字找字段只看一行（紧挨块上方的行，或最后一个表头行）。
 - **合并单元格**：只有左上角那一格有值。
 - **任意的行筛选、重采样、平滑**：只有"配置规范"里列出的那几条数据规则。
@@ -657,7 +679,7 @@ D2,3.0,0.25,2.5,3.5
 | 读取 | 把文件读成网格（打开工作簿，或解码、分列） | 文件是否损坏；扩展名与读取器是否对得上；文本的编码 <!-- Stage::Read --> |
 | 选网格 | 取配置要的那个 sheet / 节 | `grid.index`、文件里网格的个数 <!-- Stage::Grid --> |
 | 格式识别 | `match` 预筛、变体覆盖 | `match` 的行数 / 列宽要求 <!-- Stage::Match --> |
-| 芯片名 | 从文件名取芯片名 | `chip_name` 的分隔符与段序号 <!-- Stage::ChipName --> |
+| 芯片名 | 从文件名或目录名取芯片名 | `chip_name` 的分隔符与段序号；取自目录名时看 `up` <!-- Stage::ChipName --> |
 | 数据区与块切分 | 表头之后是数据区，再切成器件块 | `header`、`layout`、`data` 规则 <!-- Stage::Layout --> |
 | 器件命名 | 取器件名、去前缀、套模板 | `device_name` <!-- Stage::DeviceName --> |
 | 编号 | 从器件名里取编号 | `site_number` <!-- Stage::SiteNumber --> |
@@ -677,6 +699,8 @@ D2,3.0,0.25,2.5,3.5
 | `match.min_rows：表格只有 {n} 行，少于要求的 {m} 行`、`match.grid_width：表格宽度为 {n} 列，不在要求的范围内` | 表格特征不符 | 放宽或改对 `match` <!-- Stop::MatchRejected --> |
 | 一条配置校验的文案（如 `performance.fields：by_index 时四个字段都要写列号`） | 变体的补丁让配置不合法 | 按文案改 `variants` 里的字段 <!-- Stop::VariantInvalid --> |
 | `文件名主干按 "," 切不出第 {n} 段` | 文件名里没有这一段 | 改 `chip_name` 的 `separator` / `index` <!-- Stop::ChipNamePartMissing --> |
+| `取不到数据文件所在目录的名字（…）`、`取不到数据文件上 {n} 级目录的名字（…）` | 片名取自目录名，但文件在盘符根目录下，或往上不够那么多级 | 改 `chip_name` 的 `up`，或换一种来源 <!-- Stop::ChipDirMissing --> |
+| `所在目录按 "-" 切不出第 {n} 段`、`上 {n} 级目录按 "-" 切不出第 {m} 段` | 目录名里没有这一段 | 改 `chip_name` 的 `separator` / `index` <!-- Stop::DirNamePartMissing --> |
 | `表头之后没有数据行（表头 {n} 行，表格只有 {m} 行）`、`表头的偏移与行数加起来溢出了` | `header.offset + size` 太大 | 改 `header` <!-- Stop::HeaderBeyondGrid --> |
 | `数据区共 {n} 行，没有切出任何器件块` | 数据区是空的，或全是分隔行、被规则裁空了 | `layout` 的分隔方式、`separator.trim`、`data` 规则、`header` <!-- Stop::NoBlocks --> |
 | `布局缺少必要参数（列块宽度或块分隔方式）` | 配置校验已拦下，正常走不到 | 补 `band_width` / `separator` <!-- Stop::LayoutIncomplete --> |
@@ -684,6 +708,7 @@ D2,3.0,0.25,2.5,3.5
 | `器件名 "{x}" 不以 "{p}" 开头` | `strip_prefix` 与实际器件名不符 | 按样例原文改，或改用 `strip_chars` <!-- Stop::NamePrefixMissing --> |
 | `器件名 "{x}" 不足 {n} 个字符` | `strip_chars` 比器件名还长 | 改 `strip_chars` <!-- Stop::NameTooShort --> |
 | `配置用网格名作器件名，但网格没有名字` | 用了 `own_grid_name` / `paired_grid_name`，网格却没有名字（如文本没分节） | 换一种 `source`，或给读取器配 `sections` <!-- Stop::GridUnnamed --> |
+| `取不到数据文件所在目录的名字（…）`、`取不到数据文件上 {n} 级目录的名字（…）` | `device_name.source = dir_name`，但取不到那个目录 | 改 `up`，或换一种 `source` <!-- Stop::NameDirMissing --> |
 | `器件没有来源文本，也没有可用的命名模板` | 配置校验已拦下，正常走不到 | `paired_grid_name` 要给 `fallback` <!-- Stop::FallbackMissing --> |
 | `"{x}" 的第 {n} 个字符不是数字` | `rest_char` 取的位置不是数字 | 改 `index`；编号是多位的改用 `rest_number` <!-- Stop::SiteCharNotDigit --> |
 | `"{x}" 不是编号（应为十进制数字）` | 去前缀后剩下的不是纯数字 | 调整 `strip_*`，或改用 `rest_char` <!-- Stop::SiteNotNumber --> |
@@ -703,6 +728,7 @@ D2,3.0,0.25,2.5,3.5
 | `{主干} 光谱文件缺失`（找到了文件但读不出；默认与缺失同文案） | 读不出 | 光谱文件的编码、分隔符 <!-- Notice::SpectraUnreadable --> |
 | `{主干} 光谱文件不匹配` | 结构对不上：波长轴缺失、行 / 列数不等于"器件数 × 每器件点数"、不够波长窗口 | `axis`、`device_split`、`group_size`、`coordinate`、`window` <!-- Notice::SpectraMismatch --> |
 | `{主干} 配置槽位数不足，多余数据已跳过（{n} 个器件）` | 器件多于 `device_slots.count`，或编号超出槽位数 | 改 `count`，或用 `"derive_blocks"` <!-- Notice::SlotsOverflow --> |
+| `有 {n} 个片子都叫 "{x}"：是不同的片子，没有合并` | 同一次打开里有几个片子同名：片名取自文件名的不合并；或两个上级目录下各有一个同名的器件目录 | 要它们合成一片，让 `chip_name` 取自目录名（或目录名的一段），见"`chip_name`"一节 <!-- Notice::ChipNameDuplicate --> |
 | `配置文件 {文件名} 有错，已忽略：{原因}` | 配置目录里有一份配置加载失败，其余照常工作 | `--list-formats` 看原因，改好或删掉那个文件 <!-- Notice::ConfigInvalid --> |
 
 光谱的三种文案可以由配置的 `spectra.check.warnings` 改写，以配置里的为准。
