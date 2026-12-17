@@ -271,3 +271,35 @@ fn config_loading_reasons_match_the_catalog() {
         assert!(mentions(SKILL, literal), "技能里没有这条文案：{literal}");
     }
 }
+
+/// 技能里含 `label` 的那一行之后的第一张表格，逐行取首列里的代码（反引号里的内容）
+fn first_column_codes(skill: &str, label: &str) -> Vec<String> {
+    let start = skill.find(label).unwrap_or_else(|| panic!("技能里没有{label}"));
+    let mut cells = Vec::new();
+    let mut lines = skill[start..].lines().skip_while(|line| !line.starts_with('|')).skip(1);
+    for line in lines.by_ref() {
+        if !line.starts_with('|') {
+            break;
+        }
+        let cell = line.split('|').nth(1).unwrap_or_default().trim();
+        if cell == "---" {
+            continue;
+        }
+        cells.push(cell.split('`').nth(1).unwrap_or_default().to_string());
+    }
+    cells
+}
+
+/// "配置规范"里 `site_number` 表格的每一种写法，原样放进配置都必须合法
+/// （曾经把 `{ "from": "none" }` 错写成 `"none"`，照着写会校验失败）
+#[test]
+fn documented_site_number_forms_are_valid() {
+    let forms = first_column_codes(SKILL, "**`site_number`**");
+    assert_eq!(forms.len(), 4, "{forms:?}");
+    for form in &forms {
+        let text = format!(
+            r#"{{ "name": "t", "files": {{ "include": ["*.csv"] }}, "reader": {{ "kind": "text", "delimiter": "," }}, "performance": {{ "layout": {{ "type": "whole_grid" }}, "fields": {{ "u": 0, "j": 1, "luminance": 2, "eqe": 3 }}, "device_name": {{ "source": "constant", "template": "{{tag}}" }}, "site_number": {form} }} }}"#
+        );
+        FormatConfig::parse(&text).unwrap_or_else(|error| panic!("`site_number` 表格里的写法 {form} 放进配置不合法：{error}"));
+    }
+}
