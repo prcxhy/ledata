@@ -302,7 +302,7 @@ const MappingModeInfo = [
   '提取每个器件的"EQE"数据记录中的最大值进行mapping',
   '在此定义"有效EQE": 在记录的EQE数据中, 排除对应亮度小于该器件最大亮度10%的点后, 剩余EQE数据中的最大值。根据此进行mapping',
   '提取每个器件的"电流密度"数据记录中的最大值进行mapping',
-  "提取每个器件的\"漏电流\"的平均值进行mapping, 漏电流越小则颜色越暗。 但由于代码实现上较难判断开压, 故漏电流选取⚠️可能不准⚠️, 此mapping仅供参考"
+  "提取每个器件的\"漏电流\"的平均值进行mapping, 漏电流越小则颜色越暗。 但由于代码实现上较难判断开压, 故漏电流选取⚠️可能不准⚠️, 此mapping仅供参考。 第一个点亮度就大于0的器件没有开压之前的点, 漏电流为空, 不参与配色（玻片图上是灰色并标—）"
 ];
 
 const selectionBoxWidth = ref(0);
@@ -316,12 +316,14 @@ const filterMin = ref(0);
 function updateMapping(newIndex: number) {
   let array: number[];
 
-  let getArray = (callback: (device: DeviceData) => number) => {
+  // 当前模式下没有数值的器件（漏电流可能是空值）不参与配色
+  let getArray = (callback: (device: DeviceData) => number | null) => {
     return CHIPS.value.map((chip, ch) => {
       let subArray: number[] = [];
       chip.devices.forEach((device, dv) => {
-        if (device && !dataExclude.value[ch][dv]) {
-          subArray.push(callback(device));
+        let value = device && !dataExclude.value[ch][dv]? callback(device): null;
+        if (value !== null) {
+          subArray.push(value);
         }
       });
       return subArray;

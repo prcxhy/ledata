@@ -269,6 +269,18 @@ button:active {
     left: 3mm
 }
 
+/* 当前配色模式下没有数值的点：角上的一道短横（不挡鼠标） */
+.device-na {
+    position: absolute;
+    right: 0.3mm;
+    top: 0;
+    font-size: 7px;
+    font-weight: bold;
+    line-height: 1;
+    color: #222;
+    pointer-events: none;
+}
+
 /* 奇数个点时右列末位的空位：只占位，不响应鼠标 */
 .device-spacer {
     background-color: rgb(128, 128, 128);

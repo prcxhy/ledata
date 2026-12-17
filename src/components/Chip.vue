@@ -65,7 +65,7 @@ function getMappingColor(mode: number, device: DeviceData) {
         // let b = (Math.log10(a * 9.999 + 0.001) + 3) / 4;
         // r = Math.round(b * 223);
         // r = Math.round((Math.log10(device.leak_j) - prop.filterMin) / (prop.filterMax - prop.filterMin) * 223);
-        r = Math.round((device.leak_j - prop.filterMin) / (prop.filterMax - prop.filterMin) * 223);
+        r = Math.round(((device.leak_j ?? NaN) - prop.filterMin) / (prop.filterMax - prop.filterMin) * 223);
     }
     if(Number.isNaN(r)) {
         return 'rgb(255, 0, 255)'
@@ -73,10 +73,15 @@ function getMappingColor(mode: number, device: DeviceData) {
     return `rgb(${r + 32}, 0, 0)`
 }
 
+// 当前配色模式下没有数值的点：漏电流是空值的器件（第一个点亮度就大于 0，没有开压之前的点）
+const noValue = computed(() => {
+    return prop.devices.map(device => prop.filterMode == 4 && device?.leak_j === null)
+})
+
 const mappingColor = computed(() => {
     return prop.devices.map((device, index) => {
         if(device && !prop.exclude[index]) {
-            return getMappingColor(prop.filterMode, device);
+            return noValue.value[index]? 'rgb(144, 144, 144)': getMappingColor(prop.filterMode, device);
         } else if(!device) {
             return 'rgb(128, 128, 128)';
         } else {
@@ -140,6 +145,7 @@ const layout = computed(() => {
         }"
         @click.right.stop.prevent="$emit('exclude-toggle', [prop.chipIndex, index])">
             <p class="device-label" :style="{ fontSize: `${layout.fontSize}px` }">{{ prop.status[index]? device?.name.split('@')[0]: "空" }}</p>
+            <span v-if="noValue[index]" class="device-na" title="漏电流为空：这个器件没有开压之前的点">—</span>
         </div>
         <div v-if="layout.spacer" class="device device-right device-spacer" :style="layout.spacer">
             <p class="device-label" :style="{ fontSize: `${layout.fontSize}px` }">空</p>

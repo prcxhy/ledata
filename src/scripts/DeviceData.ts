@@ -42,11 +42,12 @@ class DeviceData {
   max_lumi: number;
   max_eqe: number;
   valid_eqe: number;
-  leak_j: number;
+  // 开压之前的各点电流密度的平均值；第一个点亮度就大于 0 的器件没有这样的点，是空值
+  leak_j: number | null;
   constructor(
     name: string, is_vis: boolean, u: number[], j: number[], luminance: number[],
     eqe: number[], wavelength: number[], spectra: number[][], max_j: number,
-    max_lumi: number, max_eqe: number, valid_eqe: number, leak_j: number,
+    max_lumi: number, max_eqe: number, valid_eqe: number, leak_j: number | null,
   ) {
     this.name = name;
     this.is_vis = is_vis;
