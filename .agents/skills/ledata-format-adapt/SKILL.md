@@ -81,7 +81,7 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 7. **槽位**：`device_slots`。
 8. **光谱**：`spectra`。同文件的直接配；独立文件时一个片子一个文件的用 `external_file`（光谱文件写进 `files.exclude`），每个电压点一个文件的用 `external_per_point`（通配里用 `<u>` 标出电压）。
 9. **附加规则**：`match`（见下一行）、`variants`、`empty_filter`、`transforms`。
-   - `match` 建议写上：引擎不检查"读出来的数据像不像话"，按列号取字段、整张表又算一个器件的配置几乎什么表都能"读出来"。用 `grid_width`（列数）这类特征把别的文件挡在「格式识别」这一步。
+   - `match`：按列号取字段的配置**必须写** `grid_width` 或 `header_text` 其一（不写校验不过）。引擎不检查"读出来的数据像不像话"，按列号取字段时几乎什么表都能"读出来"。`grid_width`（列数）最省事；列数可能变的格式用 `header_text`（表头里最稳定的词）把别的文件挡在「格式识别」这一步。
    - `priority` 不要轻易加：它让这份配置排到内置配置前面，加了就必须做 ⑥ 的第 5 步。
 
 ### ④ 实测
@@ -193,8 +193,11 @@ c1 表格的格式不受支持
 | --- | --- |
 | `min_rows` | 网格至少这么多行 |
 | `grid_width` | 网格宽度（列数），写一个数或一个数组，如 `[320, 88]` |
+| `header_text` | 最后一个表头行里都要出现的文字，写一个字符串或一个数组，如 `"VOLT"`、`["VOLT", "EQE"]`。不分大小写、忽略首尾空白；`along_columns` 时看的是转置后的表头行 |
 
-只对第一个性能网格（转置前）做这两项廉价检查，用来让一份配置不去碰别的格式的文件。不满足时停在「格式识别」，原因里写明差在哪。**建议写上**：引擎不检查"读出来的数据像不像话"，取不到数值的单元格一律按 0 读——按列号取字段、整张表又算一个器件的配置，几乎任何表都能"读出来"。`grid_width`（列数）是最省事的一道闸。
+只对第一个性能网格做这几项廉价检查（行数、列宽按转置前的方向数，表头文字按转置后的方向找），用来让一份配置不去碰别的格式的文件。不满足时停在「格式识别」，原因里写明差在哪。**按列号取字段（`by_index`）的配置必须写 `grid_width` 或 `header_text` 其一**，不写校验不过：引擎不检查"读出来的数据像不像话"，取不到数值的单元格一律按 0 读——按列号取字段的配置几乎任何表都能"读出来"。`grid_width`（列数）是最省事的一道闸；设备软件多导一列就失效的格式用 `header_text`，挑表头里最稳定的词（如 `["VOLT", "EQE"]`），不要挑带单位、可能变的那几个。按表头文字取字段（`by_header_text`）的配置不强制，但也建议写。
+
+`variants` 的 `when` 写法同 `match`，三种条件都能用。
 
 ### `chip_name`——片子（芯片）的名字
 
@@ -422,6 +425,8 @@ c1 表格的格式不受支持
 | --- | --- |
 | `reader.delimiter` | 分列方式不能为空 |
 | `reader.numbers` | 小数点是逗号时，千分位分隔符不能再是逗号 |
+| `match` | `fields` 按列号定位（`by_index`）时必须写 `grid_width` 或 `header_text` 其一 |
+| `match.header_text`、`variants[].when.header_text` | 表头文字不能是空的或只有空白 |
 | `performance.layout.band_width` | `column_bands` 必须指定大于 0 的列块宽度 |
 | `performance.layout.separator` | `row_bands` 必须指定块分隔方式 |
 | `performance.grid` | `layout = per_grid` 必须配 `grid.select = all`，反之亦然 |
@@ -432,7 +437,7 @@ c1 表格的格式不受支持
 | `performance.device_name.source` | `paired_grid_name` 需要 `spectra.container` 为 `same_file_grids` |
 | `performance.device_name.fallback` | `source = paired_grid_name` 时必须给出；其他来源不能给 |
 | `performance.fields` | `by_index` 时四个字段都要写列号；`by_header_text` 时都要写表头文字 |
-| `performance.header` | `by_header_text` 需要至少一行表头（`size` 不能为 0） |
+| `performance.header` | `by_header_text` 需要至少一行表头（`size` 不能为 0）；写了 `match.header_text` 时也是 |
 | `performance.unit_scale.u` / `.j` / `.luminance` / `.eqe` | 换算系数必须是有限的正数 |
 | `device_slots.mapping` | `site_minus_1` 需要 `site_number` 给出编号（`rest_char`、`rest_number`） |
 | `spectra.container` | `layout = per_grid` 时光谱不能再取自 `same_file_grids`，改用 `same_grid_region` 或 `external_file` |
@@ -593,7 +598,7 @@ D2,3.0,0.25,2.5,3.5
   "name": "xpqy-rowblocks",
   "files": { "include": ["*.xlsx", "*.xls", "*.xlsm", "*.xlsb", "*.ods"] },
   "reader": { "kind": "spreadsheet" },
-  "match": { "min_rows": 2 },
+  "match": { "min_rows": 2, "header_text": ["VOLT", "EQE"] },
   "chip_name": { "source": "filename_parts", "separator": ",", "index": 2 },
   "device_kind": "visible",
   "performance": {
@@ -759,7 +764,8 @@ CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
 | --- | --- | --- |
 | `电子表格打不开：…`、`文本不是合法的 GBK 编码`、`文件读不出来：…` | 文件读不出来 | 扩展名与读取器不符（如 xlsx 配成了 text）；文本改 `encoding`；文件损坏则请用户重新导出 <!-- Stop::Unreadable --> |
 | `配置要的第 {n} 个网格不存在（文件里共 {m} 个）` | `grid.index` 超出网格个数 | 改 `index`（从 0 起）；文本文件检查 `reader.sections` <!-- Stop::GridMissing --> |
-| `match.min_rows：表格只有 {n} 行，少于要求的 {m} 行`、`match.grid_width：表格宽度为 {n} 列，不在要求的范围内` | 表格特征不符 | 放宽或改对 `match` <!-- Stop::MatchRejected --> |
+| `match.min_rows：表格只有 {n} 行，少于要求的 {m} 行`、`match.grid_width：表格宽度为 {n} 列，不在要求的范围内` | 表格特征不符 | 放宽或改对 `match` |
+| `match.header_text：最后一个表头行里找不到 "{x}"` | 表头行里没有这段文字（看的是 `header` 指定的最后一个表头行；每个器件块各带表头的格式看的是第一行表头） | 照样例原文改关键字；表头不在第一行时检查 `header.offset` <!-- Stop::MatchRejected --> |
 | 一条配置校验的文案（如 `performance.fields：by_index 时四个字段都要写列号`） | 变体的补丁让配置不合法 | 按文案改 `variants` 里的字段 <!-- Stop::VariantInvalid --> |
 | `文件名主干按 "," 切不出第 {n} 段` | 文件名里没有这一段 | 改 `chip_name` 的 `separator` / `index` <!-- Stop::ChipNamePartMissing --> |
 | `取不到数据文件所在目录的名字（…）`、`取不到数据文件上 {n} 级目录的名字（…）` | 片名取自目录名，但文件在盘符根目录下，或往上不够那么多级 | 改 `chip_name` 的 `up`，或换一种来源 <!-- Stop::ChipDirMissing --> |

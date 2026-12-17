@@ -69,6 +69,7 @@ fn config(edit: impl FnOnce(&mut serde_json::Value)) -> FormatConfig {
         "name": "t",
         "files": { "include": ["*.xlsx"] },
         "reader": { "kind": "spreadsheet" },
+        "match": { "header_text": ["VOLT", "EQE"] },
         "chip_name": { "source": "file_stem" },
         "performance": {
             "layout": { "type": "row_bands", "separator": { "type": "blank_line" } },
@@ -191,7 +192,10 @@ fn every_step_can_be_named() {
     let boolean = new_layout(&dir, "boolean", &[Some(("Site1", 0.0))]);
     let mut wb = rust_xlsxwriter::Workbook::new();
     let ws = wb.add_worksheet();
-    ws.write(0, 0, "Site").unwrap();
+    // 表头照常带着（过得了格式识别），器件块的首格是个布尔值
+    for (col, text) in ["Site", "VOLT(V)", "EQE(%)"].iter().enumerate() {
+        ws.write(0, col as u16, *text).unwrap();
+    }
     ws.write_boolean(1, 0, true).unwrap();
     ws.write(1, 1, 0.0).unwrap();
     wb.save(&boolean).unwrap();
@@ -216,6 +220,49 @@ fn every_step_can_be_named() {
         one(&path, &|json| json["performance"]["fields"]["eqe"] = serde_json::json!(9)),
         (Stage::Fields, "字段在第 10 列，超出网格宽度（7 列）".into())
     );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `match.header_text`：最后一个表头行里这些文字都要出现（不分大小写、忽略首尾空白）；
+/// 与 `grid_width` 并用时都要满足；表头不在第一行时只看最后一个表头行
+#[test]
+fn header_text_is_looked_up_in_the_last_header_row() {
+    let dir = unique_temp_dir("stages_header_text");
+    let path = new_layout(&dir, STEM, &[Some(("Site1", 0.0)), Some(("Site1", 1.0))]);
+    // 命中：大小写、首尾空白不计
+    let hit = config(|json| json["match"] = serde_json::json!({ "header_text": [" volt ", "eqe"], "grid_width": 7 }));
+    assert!(parse_full(&path, std::slice::from_ref(&hit)).is_ok());
+    // 不命中：停在格式识别
+    let miss = config(|json| json["match"]["header_text"] = serde_json::json!(["VOLT", "Radiance"]));
+    assert_eq!(stop_of(&path, std::slice::from_ref(&miss)), (Stage::Match, "match.header_text：最后一个表头行里找不到 \"Radiance\"".into()));
+    // 与 grid_width 并用：列宽不对时先报列宽
+    let narrow = config(|json| json["match"] = serde_json::json!({ "header_text": "VOLT", "grid_width": 8 }));
+    assert_eq!(stop_of(&path, std::slice::from_ref(&narrow)), (Stage::Match, "match.grid_width：表格宽度为 7 列，不在要求的范围内".into()));
+
+    // 表头在第二行（上面一行是标题）：只看最后一个表头行
+    let titled = dir.join("titled.xlsx");
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write(0, 0, "Test report").unwrap();
+    for (col, text) in ["Site", "VOLT(V)", "CURR(mA)", "CD", "PDCURR(A)", "Luminance", "EQE(%)"].iter().enumerate() {
+        ws.write(1, col as u16, *text).unwrap();
+    }
+    for row in 2..4u32 {
+        ws.write(row, 0, "Site1").unwrap();
+        ws.write(row, 1, (row - 2) as f64).unwrap();
+        ws.write(row, 3, 0.1).unwrap();
+        ws.write(row, 5, 10.0).unwrap();
+        ws.write(row, 6, 5.0).unwrap();
+    }
+    wb.save(&titled).unwrap();
+    let second = |text: &str| {
+        config(|json| {
+            json["performance"]["header"] = serde_json::json!({ "offset": 1, "size": 1 });
+            json["match"] = serde_json::json!({ "header_text": text });
+        })
+    };
+    assert!(parse_full(&titled, std::slice::from_ref(&second("VOLT"))).is_ok());
+    assert_eq!(stop_of(&titled, std::slice::from_ref(&second("Report"))), (Stage::Match, "match.header_text：最后一个表头行里找不到 \"Report\"".into()));
     fs::remove_dir_all(&dir).ok();
 }
 

@@ -2,7 +2,7 @@
   "name": "xpqy-rowblocks",
   "files": { "include": ["*.xlsx", "*.xls", "*.xlsm", "*.xlsb", "*.ods"] },
   "reader": { "kind": "spreadsheet" },
-  "match": { "min_rows": 2 },
+  "match": { "min_rows": 2, "header_text": ["VOLT", "EQE"] },
   "chip_name": { "source": "filename_parts", "separator": ",", "index": 2 },
   "device_kind": "visible",
   "performance": {

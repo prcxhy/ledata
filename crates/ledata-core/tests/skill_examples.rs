@@ -343,7 +343,7 @@ fn documented_site_number_forms_are_valid() {
     assert_eq!(forms.len(), 4, "{forms:?}");
     for form in &forms {
         let text = format!(
-            r#"{{ "name": "t", "files": {{ "include": ["*.csv"] }}, "reader": {{ "kind": "text", "delimiter": "," }}, "performance": {{ "layout": {{ "type": "whole_grid" }}, "fields": {{ "u": 0, "j": 1, "luminance": 2, "eqe": 3 }}, "device_name": {{ "source": "constant", "template": "{{tag}}" }}, "site_number": {form} }} }}"#
+            r#"{{ "name": "t", "files": {{ "include": ["*.csv"] }}, "reader": {{ "kind": "text", "delimiter": "," }}, "match": {{ "grid_width": 4 }}, "performance": {{ "layout": {{ "type": "whole_grid" }}, "fields": {{ "u": 0, "j": 1, "luminance": 2, "eqe": 3 }}, "device_name": {{ "source": "constant", "template": "{{tag}}" }}, "site_number": {form} }} }}"#
         );
         FormatConfig::parse(&text).unwrap_or_else(|error| panic!("`site_number` 表格里的写法 {form} 放进配置不合法：{error}"));
     }

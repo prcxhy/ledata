@@ -85,7 +85,7 @@ impl FormatSet {
             .map(|index| FormatInfo {
                 name: self.configs[index].name.clone(),
                 priority: self.configs[index].priority,
-                extensions: self.configs[index].files.extensions().map(str::to_string).collect(),
+                extensions: extensions_of(std::slice::from_ref(&self.configs[index])),
                 file: self.files[index].clone(),
             })
             .collect()

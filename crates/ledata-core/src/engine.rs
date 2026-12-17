@@ -179,21 +179,25 @@ struct Draft {
 
 /// 用一份配置解析一个文件；不适用时返回停在哪一步
 fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, Stop> {
-    // 格式识别与变体判断看第一个性能网格（原始方向）
+    // 格式识别与变体判断看第一个性能网格：行数、列宽按原始方向数；表头文字按记录方向摆正后、在最后一个表头行里找
+    // （变体不改表头的位置，所以在变体判断之前）
     let head = match &cfg.performance.grid {
         GridSelect::ByIndex { index } => *index,
         GridSelect::All => 0,
     };
     let head = grids.get(head).ok_or(Stop::GridMissing { index: head, total: grids.len() })?;
-    cfg.matcher.check(head).map_err(Stop::MatchRejected)?;
-    let cfg = &cfg.resolve(head).map_err(Stop::VariantInvalid)?;
+    // 横向记录（along_columns）的先做逻辑转置，之后的所有步骤都按"记录沿行"处理，只认转置后的网格
+    let along_columns = cfg.performance.record_axis == RecordAxis::AlongColumns;
+    let first = oriented(head, along_columns);
+    let header_row = cfg.performance.header.offset.checked_add(cfg.performance.header.size).filter(|&end| end > 0).map(|end| end - 1);
+    let header = header_row.and_then(|row| first.rows.get(row).map(Vec::as_slice));
+    cfg.matcher.check(head, header).map_err(Stop::MatchRejected)?;
+    let cfg = &cfg.resolve(head, header).map_err(Stop::VariantInvalid)?;
     let chip_name = chip_name(&cfg.chip_name, ctx)?;
     let is_vis = cfg.device_kind == DeviceKind::Visible;
     let perf = &cfg.performance;
 
-    // 参与性能解析的网格：默认只有选中的那一个，layout = per_grid 时是全部网格。
-    // 横向记录（along_columns）的先做逻辑转置，之后的所有步骤都按"记录沿行"处理，只认转置后的网格
-    let along_columns = perf.record_axis == RecordAxis::AlongColumns;
+    // 参与性能解析的网格：默认只有选中的那一个，layout = per_grid 时是全部网格
     let perf_grids: Vec<Cow<'_, Grid>> = match (&perf.grid, perf.layout.kind) {
         (GridSelect::All, _) | (_, LayoutKind::PerGrid) => grids.iter().map(|grid| oriented(grid, along_columns)).collect(),
         (GridSelect::ByIndex { index }, _) => vec![oriented(grids.get(*index).ok_or(Stop::GridMissing { index: *index, total: grids.len() })?, along_columns)],

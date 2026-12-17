@@ -41,11 +41,13 @@ fn parse_with(config: &Json, path: &Path) -> Result<(Chip, Option<String>), Stri
 
 /// 基础配置：电子表格、行块布局、记录沿行、按下标定位字段、无光谱。
 /// 每个数据块 = [名称, U, J, 亮度, EQE]，名称去掉前 4 个字符、取第 1 个字符作编号。
+/// 按列号取字段必须写 match：这里核对表头行里有 "J"（各形态的表头都是 titles()）
 fn base_config() -> Json {
     serde_json::json!({
         "name": "t",
         "files": { "include": ["*.xlsx"] },
         "reader": { "kind": "spreadsheet" },
+        "match": { "header_text": "j" },
         "chip_name": { "source": "file_stem" },
         "performance": {
             "layout": { "type": "row_bands", "separator": { "type": "blank_line" } },
@@ -617,6 +619,7 @@ fn record_shuffled(d: usize, i: usize) -> Vec<Option<Val>> {
 
 fn by_header_config() -> Json {
     let mut config = base_config();
+    config["match"] = serde_json::json!({ "header_text": "curr" });
     config["performance"]["fields"] = serde_json::json!({ "locator": "by_header_text", "u": "volt", "j": "curr", "luminance": "lum", "eqe": "eqe" });
     config
 }
@@ -787,6 +790,7 @@ fn text_delimiters_and_layouts() {
                 config["performance"]["layout"] = layout.clone();
                 config["performance"]["record_axis"] = serde_json::json!(axis);
                 if *locator == "header" {
+                    config["match"] = serde_json::json!({ "header_text": "curr" });
                     config["performance"]["fields"] = header_fields.clone();
                 }
                 // 配置里的 "whitespace" 是关键字：文本里用连续两个空格，顺便验证连续空白算一个

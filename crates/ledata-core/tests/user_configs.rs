@@ -17,6 +17,7 @@ const DEMO: &str = r#"
   "name": "demo",
   "files": { "include": ["*.xlsx"] },
   "reader": { "kind": "spreadsheet" },
+  "match": { "header_text": "EQE" },
   "chip_name": { "source": "file_stem" },
   "performance": {
     "layout": { "type": "row_bands", "separator": { "type": "blank_line" } },
@@ -39,12 +40,12 @@ fn use_config_dir(dir: &Path) -> MutexGuard<'static, ()> {
     turn
 }
 
-/// 表头 + 器件块（块之间空一行），每块 2 个电压点
+/// 表头 + 器件块（块之间空一行），每块 2 个电压点。表头用的是设备软件的原话：内置行块配置按它认这种格式
 fn sample(dir: &Path, stem: &str, devices: &[&str]) -> PathBuf {
     let path = dir.join(format!("{stem}.xlsx"));
     let mut wb = rust_xlsxwriter::Workbook::new();
     let ws = wb.add_worksheet();
-    for (col, text) in ["Device", "V", "I", "J", "P", "L", "EQE"].iter().enumerate() {
+    for (col, text) in ["Site", "VOLT(V)", "CURR(mA)", "CD", "PDCURR(A)", "Luminance", "EQE(%)"].iter().enumerate() {
         ws.write(0, col as u16, *text).unwrap();
     }
     let mut row = 1;
@@ -223,10 +224,14 @@ fn literal_suffixes_count_as_extensions_and_names_are_trimmed() {
     fs::write(configs.join("narrow.json"), narrow.replace("\"demo\"", "\" narrow \"")).unwrap();
     // 去掉空白后与上一份重名：照常按重名报
     fs::write(configs.join("z_again.json"), narrow.replace("\"demo\"", "\"narrow\"")).unwrap();
+    // 两个通配取出同一个扩展名：清单里只列一次
+    let twice = DEMO.replace("\"demo\"", "\"twice\"").replace("\"*.xlsx\"", "\"PEQE.txt\", \"*-PEQE.txt\"");
+    fs::write(configs.join("twice.json"), twice).unwrap();
 
     let set = catalog::load();
-    assert_eq!(set.configs.iter().map(|config| config.name.as_str()).collect::<Vec<_>>(), ["xpqy-columnbands", "xpqy-rowblocks", "text-tsv", "narrow"]);
+    assert_eq!(set.configs.iter().map(|config| config.name.as_str()).collect::<Vec<_>>(), ["xpqy-columnbands", "xpqy-rowblocks", "text-tsv", "narrow", "twice"]);
     assert_eq!(set.info()[3].extensions, ["dat"]);
+    assert_eq!(set.info()[4].extensions, ["txt"]);
     assert_eq!(supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv", "dat"]);
     assert_eq!(set.problems, [Notice::ConfigInvalid { file: "z_again.json".into(), reason: "配置名 \"narrow\" 与另一份用户配置重名".into() }]);
     fs::remove_dir_all(&work).ok();

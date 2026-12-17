@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Deserializer};
 
-use crate::grid::Grid;
+use crate::grid::{Cell, Grid};
 use crate::ops;
 
 pub type ConfigError = String;
@@ -16,6 +16,20 @@ fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<usize>,
     enum OneOrMany {
         One(usize),
         Many(Vec<usize>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(v) => vec![v],
+        OneOrMany::Many(v) => v,
+    })
+}
+
+/// 同上，文字版：`"header_text": "Voltage"` 与 `["Voltage", "EQE"]` 等价
+fn one_or_many_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
     }
     Ok(match OneOrMany::deserialize(deserializer)? {
         OneOrMany::One(v) => vec![v],
@@ -744,10 +758,15 @@ pub struct Match {
     pub min_rows: Option<usize>,
     #[serde(default, deserialize_with = "one_or_many")]
     pub grid_width: Vec<usize>,
+    /// 最后一个表头行里都要出现的文字（写一个字符串或数组）；不分大小写、忽略首尾空白
+    #[serde(default, deserialize_with = "one_or_many_text")]
+    pub header_text: Vec<String>,
 }
 
 impl Match {
-    pub fn check(&self, grid: &Grid) -> Result<(), ConfigError> {
+    /// `header` 是按记录方向摆正后的最后一个表头行；配置的表头行不在表格里时为 None——
+    /// 这时核对不了表头文字，留给后面"数据区"那一步去报原因
+    pub fn check(&self, grid: &Grid, header: Option<&[Cell]>) -> Result<(), ConfigError> {
         if let Some(min) = self.min_rows {
             if grid.height() < min {
                 return Err(format!("match.min_rows：表格只有 {} 行，少于要求的 {min} 行", grid.height()));
@@ -756,12 +775,24 @@ impl Match {
         if !self.grid_width.is_empty() && !self.grid_width.contains(&grid.width()) {
             return Err(format!("match.grid_width：表格宽度为 {} 列，不在要求的范围内", grid.width()));
         }
+        if let Some(want) = self.missing_header_text(header) {
+            return Err(format!("match.header_text：最后一个表头行里找不到 \"{want}\""));
+        }
         Ok(())
     }
 
+    /// 表头文字里第一个在表头行中找不到的；核对不了（表头行不在表格里）时为 None
+    fn missing_header_text(&self, header: Option<&[Cell]>) -> Option<&str> {
+        let cells = header?;
+        self.header_text.iter().map(String::as_str).find(|want| {
+            let want = want.trim().to_lowercase();
+            !cells.iter().any(|cell| cell.as_text().is_some_and(|text| text.trim().to_lowercase().contains(&want)))
+        })
+    }
+
     /// 变体的触发条件；没写任何条件时恒成立
-    pub fn holds(&self, grid: &Grid) -> bool {
-        self.check(grid).is_ok()
+    pub fn holds(&self, grid: &Grid, header: Option<&[Cell]>) -> bool {
+        self.check(grid, header).is_ok()
     }
 }
 
@@ -916,10 +947,11 @@ impl FormatConfig {
         Ok(config)
     }
 
-    /// 按表格特征命中第一条变体并覆盖对应字段，随后校验组合合法性
-    pub fn resolve(&self, grid: &Grid) -> Result<FormatConfig, ConfigError> {
+    /// 按表格特征命中第一条变体并覆盖对应字段，随后校验组合合法性。
+    /// `header` 是第一个性能网格按记录方向摆正后的最后一个表头行（变体的 `when` 可以核对表头文字）
+    pub fn resolve(&self, grid: &Grid, header: Option<&[Cell]>) -> Result<FormatConfig, ConfigError> {
         let mut config = self.clone();
-        if let Some(variant) = self.variants.iter().find(|v| v.when_.holds(grid)) {
+        if let Some(variant) = self.variants.iter().find(|v| v.when_.holds(grid, header)) {
             if let Some(kind) = variant.device_kind {
                 config.device_kind = kind;
             }
@@ -1028,6 +1060,21 @@ impl FormatConfig {
         }
         if perf.fields.locator == Locator::HeaderText && perf.header.size == 0 {
             return Err("performance.header：by_header_text 需要至少一行表头（header.size 不能为 0）".into());
+        }
+        // 按列号取字段的配置自己证明不了"这个文件是这种格式"：必须有一样廉价特征
+        // （取不到数值的单元格一律按 0 读，没有特征的话几乎任何表都能"读出来"）
+        if perf.fields.locator == Locator::ByIndex && self.matcher.grid_width.is_empty() && self.matcher.header_text.is_empty() {
+            return Err("match：按列号取字段（by_index）的配置必须写 grid_width 或 header_text，用来把别的格式的文件挡在格式识别这一步".into());
+        }
+        if !self.matcher.header_text.is_empty() && perf.header.size == 0 {
+            return Err("performance.header：match.header_text 需要至少一行表头（header.size 不能为 0）".into());
+        }
+        let mut matchers = vec![("match.header_text".to_string(), &self.matcher)];
+        matchers.extend(self.variants.iter().enumerate().map(|(index, variant)| (format!("variants[{index}].when.header_text"), &variant.when_)));
+        for (path, matcher) in matchers {
+            if matcher.header_text.iter().any(|text| text.trim().is_empty()) {
+                return Err(format!("{path}：表头文字不能为空"));
+            }
         }
         // 单位换算的系数：有限的正数
         for (field, factor) in [("u", perf.unit_scale.u), ("j", perf.unit_scale.j), ("luminance", perf.unit_scale.luminance), ("eqe", perf.unit_scale.eqe)] {
@@ -1166,9 +1213,11 @@ mod tests {
     use super::*;
     use crate::grid::Cell;
 
+    /// 没写 `match` 的补一个列宽特征（按列号取字段的配置必须写 match，这条规则另有测试）
     fn parse(text: &str) -> Result<FormatConfig, ConfigError> {
+        let matcher = if text.contains("\"match\"") { "" } else { ", \"match\": { \"grid_width\": 4 }" };
         FormatConfig::parse(&format!(
-            "{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, {} }}",
+            "{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}{matcher}, {} }}",
             text
         ))
     }
@@ -1428,6 +1477,58 @@ mod tests {
         assert!(parse(&format!("{}, {same_stem}", performance(&[ROW_BANDS_OK, FIELDS, NAME])).replace("\"strategy\": \"same_stem\"", "\"strategy\": \"same_stem\", \"extensions\": [\"csv\"]")).is_ok());
     }
 
+    /// 按列号取字段的配置必须写 match（`grid_width` 或 `header_text`）；按表头文字取字段的不必。
+    /// `header_text` 可以是一个字符串或数组，文字不能为空，配置要有表头行；变体的 `when` 同样可以核对表头文字
+    #[test]
+    fn by_index_fields_need_a_match_feature() {
+        let by_header = "\"fields\": { \"locator\": \"by_header_text\", \"u\": \"V\", \"j\": \"J\", \"luminance\": \"L\", \"eqe\": \"E\" }";
+        let config = |matcher: &str, parts: &[&str]| {
+            format!("{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}{matcher}, {} }}", performance(parts))
+        };
+        // 不写 match，或只写行数：行数多少都证明不了是这种格式
+        for matcher in ["", ", \"match\": { \"min_rows\": 2 }"] {
+            let err = FormatConfig::parse(&config(matcher, &[ROW_BANDS_OK, FIELDS, NAME])).unwrap_err();
+            assert!(err.starts_with("match："), "{matcher} -> {err}");
+        }
+        assert!(FormatConfig::parse(&config(", \"match\": { \"grid_width\": 4 }", &[ROW_BANDS_OK, FIELDS, NAME])).is_ok());
+        assert!(FormatConfig::parse(&config("", &[ROW_BANDS_OK, by_header, NAME])).is_ok());
+
+        let header_match = ", \"match\": { \"header_text\": \"Voltage\" }";
+        assert!(FormatConfig::parse(&config(header_match, &[ROW_BANDS_OK, FIELDS, NAME])).is_ok());
+        let many = FormatConfig::parse(&config(", \"match\": { \"header_text\": [\"Voltage\", \"EQE\"] }", &[ROW_BANDS_OK, FIELDS, NAME])).unwrap();
+        assert_eq!(many.matcher.header_text, ["Voltage", "EQE"]);
+        let err = FormatConfig::parse(&config(", \"match\": { \"header_text\": [\"Voltage\", \" \"] }", &[ROW_BANDS_OK, FIELDS, NAME])).unwrap_err();
+        assert!(err.starts_with("match.header_text：表头文字不能为空"), "{err}");
+        let err = FormatConfig::parse(&config(header_match, &[ROW_BANDS_OK, FIELDS, NAME, "\"header\": { \"size\": 0 }"])).unwrap_err();
+        assert!(err.starts_with("performance.header：match.header_text"), "{err}");
+        let variant = ", \"variants\": [ { \"when\": { \"header_text\": \" \" }, \"device_kind\": \"infrared\" } ]";
+        let err = FormatConfig::parse(&format!("{}{variant}}}", config("", &[ROW_BANDS_OK, by_header, NAME]).trim_end_matches('}'))).unwrap_err();
+        assert!(err.starts_with("variants[0].when.header_text"), "{err}");
+
+        // 表头预筛：最后一个表头行里这些文字都要出现（不分大小写、忽略首尾空白）
+        let row = |texts: &[&str]| texts.iter().map(|text| Cell::Text((*text).to_string())).collect::<Vec<_>>();
+        let matcher = Match { min_rows: None, grid_width: Vec::new(), header_text: vec![" volt ".into(), "eqe".into()] };
+        assert!(matcher.check(&grid(4), Some(&row(&["Site", "VOLT(V)", "EQE(%)", "x"]))).is_ok());
+        let err = matcher.check(&grid(4), Some(&row(&["Site", "VOLT(V)", "J", "x"]))).unwrap_err();
+        assert_eq!(err, "match.header_text：最后一个表头行里找不到 \"eqe\"");
+        // 表头行不在表格里时核对不了：不在这一步报，留给"数据区"那一步
+        assert!(matcher.check(&grid(4), None).is_ok());
+        // 与 grid_width 并用：都满足才通过，列宽在前
+        let both = Match { grid_width: vec![8], ..matcher };
+        let err = both.check(&grid(4), Some(&row(&["Site", "VOLT(V)", "EQE(%)", "x"]))).unwrap_err();
+        assert!(err.starts_with("match.grid_width"), "{err}");
+        assert!(both.check(&grid(8), Some(&row(&["Site", "VOLT(V)", "EQE(%)", "x"]))).is_ok());
+
+        // 变体的 when 核对表头文字：命中才覆盖
+        let text = format!("{}{variant}}}", config(", \"match\": { \"grid_width\": 4 }", &[ROW_BANDS_OK, FIELDS, NAME]).trim_end_matches('}'))
+            .replace("\" \"", "\"Luminance\"");
+        let config = FormatConfig::parse(&text).unwrap();
+        let luminance = config.resolve(&grid(4), Some(&row(&["Site", "VOLT(V)", "Luminance(cd/m2)", "x"]))).unwrap();
+        assert_eq!(luminance.device_kind, DeviceKind::Infrared);
+        let plain = config.resolve(&grid(4), Some(&row(&["Site", "VOLT(V)", "EQE(%)", "x"]))).unwrap();
+        assert_eq!(plain.device_kind, DeviceKind::Visible);
+    }
+
     /// 以字面的 `.扩展名` 结尾的写法都产生扩展名（打开对话框的文件类型由此生成）；其余不产生
     #[test]
     fn extensions_come_from_literal_suffixes() {
@@ -1446,7 +1547,7 @@ mod tests {
     #[test]
     fn config_name_is_trimmed() {
         let full = format!(
-            "{{ \"name\": \" x \", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, {} }}",
+            "{{ \"name\": \" x \", \"files\": {{ \"include\": [\"*.csv\"] }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, \"match\": {{ \"grid_width\": 4 }}, {} }}",
             performance(&[ROW_BANDS_OK, FIELDS, NAME])
         );
         assert_eq!(FormatConfig::parse(&full).unwrap().name, "x");
@@ -1473,13 +1574,13 @@ mod tests {
         let configs = crate::builtin::configs();
         assert!(configs.iter().all(|config| config.validate().is_ok()));
         let columnbands = configs.iter().find(|c| c.name == "xpqy-columnbands").unwrap();
-        let infrared = columnbands.resolve(&grid(88)).unwrap();
+        let infrared = columnbands.resolve(&grid(88), None).unwrap();
         assert_eq!(infrared.device_kind, DeviceKind::Infrared);
         assert_eq!(infrared.performance.layout.band_width, Some(11));
         assert_eq!((infrared.performance.fields.j.clone(), infrared.performance.fields.eqe.clone()), (FieldLoc::Index(7), FieldLoc::Index(5)));
-        let visible = columnbands.resolve(&grid(320)).unwrap();
+        let visible = columnbands.resolve(&grid(320), None).unwrap();
         assert_eq!(visible.device_kind, DeviceKind::Visible);
         assert_eq!(visible.performance.layout.band_width, Some(40));
-        assert!(columnbands.matcher.check(&grid(40)).is_err());
+        assert!(columnbands.matcher.check(&grid(40), None).is_err());
     }
 }

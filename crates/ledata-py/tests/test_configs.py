@@ -19,6 +19,7 @@ DEMO = {
     "name": "demo",
     "files": {"include": ["*.xlsx"]},
     "reader": {"kind": "spreadsheet"},
+    "match": {"header_text": "EQE"},
     "chip_name": {"source": "file_stem"},
     "performance": {
         "layout": {"type": "row_bands", "separator": {"type": "blank_line"}},
