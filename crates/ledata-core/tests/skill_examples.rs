@@ -11,7 +11,7 @@ mod common;
 use std::fs;
 
 use common::*;
-use ledata_core::{FormatConfig, parse_file_with};
+use ledata_core::{parse_dir_with, parse_file_with, FormatConfig};
 
 const SKILL: &str = include_str!("../../../.agents/skills/ledata-format-adapt/SKILL.md");
 const STATUS: &str = include_str!("../src/status.rs");
@@ -251,6 +251,48 @@ fn starter_examples_read_what_the_document_says() {
     assert_eq!(devices.len(), 4);
     assert_eq!(devices.iter().flatten().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["T1@demo-sample", "T2@demo-sample"]);
     assert_eq!(devices[1].as_ref().unwrap().u, [1.0, 2.0]);
+    fs::remove_dir_all(&work).ok();
+}
+
+/// 示例 7 按文档里描述的样例实测：每个器件一个目录、光谱每个电压一个文件、电流密度换算
+#[test]
+fn per_point_example_reads_what_the_document_says() {
+    let work = unique_temp_dir("skill_example_per_point");
+    let blocks = example(7);
+    let config = FormatConfig::parse(&blocks.iter().find(|(lang, _)| lang == "json").unwrap().1).unwrap();
+    // 文件范围是窄的：光谱文件（也是 txt）不归这份配置
+    assert!(config.files.matches("PEQE.txt") && !config.files.matches("P 1.00V.txt"), "示例 7 的 files.include 太宽");
+    let performance = blocks.iter().find(|(lang, _)| lang == "tsv").unwrap().1.clone();
+    let spectrum = blocks.iter().find(|(lang, _)| lang == "txt").unwrap().1.clone();
+    let wafer = work.join("Wafer-1");
+    // D1 有 1 V、2 V 的光谱文件（没有 0 V 的）；D2 一个光谱文件都没有
+    for device in ["D1", "D2"] {
+        fs::create_dir_all(wafer.join(device)).unwrap();
+        fs::write(wafer.join(device).join("PEQE.txt"), &performance).unwrap();
+    }
+    // D1 的 1 V 文件就是文档里那份样例；2 V 的文件照它的样子另造一份（强度翻倍）
+    fs::write(wafer.join("D1").join("P 1.00V.txt"), &spectrum).unwrap();
+    let header = spectrum.lines().next().unwrap();
+    fs::write(wafer.join("D1").join("P 2.00V.txt"), format!("{header}\n380\t0.2\n381\t0.24\n")).unwrap();
+
+    let outcome = parse_dir_with(&wafer, std::slice::from_ref(&config)).unwrap();
+    assert_eq!(outcome.chips.len(), 1);
+    let chip = &outcome.chips[0];
+    assert_eq!(chip.name, "Wafer-1");
+    let devices = chip.devices.iter().flatten().collect::<Vec<_>>();
+    assert_eq!(devices.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["D1@Wafer-1", "D2@Wafer-1"]);
+    // 光谱的行与电压点一一对应；没有文件的 0 V 那一行留 0；电流密度从 A/cm² 换算成了 mA/cm²
+    let first = devices[0];
+    assert_eq!(first.u, [0.0, 1.0, 2.0]);
+    assert_eq!(first.j, [0.0, 1.0, 2.0]);
+    assert_eq!(first.max_j, 2.0);
+    assert_eq!(first.wavelength, [380.0, 381.0]);
+    assert_eq!(first.spectra, [[0.0, 0.0], [0.1, 0.12], [0.2, 0.24]]);
+    assert!(devices[1].wavelength.is_empty());
+    // 合成一片的两个文件各有各的提示；读过的光谱文件没有再被当成主数据文件
+    assert_eq!(outcome.warnings, ["PEQE 有 1 个电压点没有光谱文件：0 V；PEQE 光谱文件缺失"]);
+    assert!(outcome.errors.is_empty());
+    assert_eq!((outcome.matched[0].merged, outcome.matched[0].stem.as_str()), (2, "Wafer-1"));
     fs::remove_dir_all(&work).ok();
 }
 

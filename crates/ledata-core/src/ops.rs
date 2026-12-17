@@ -28,6 +28,31 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// 通配里的捕获 `<name>` 在 `text` 里对应到的数字：通配在 `<name>` 处切成前后两段，各按通配匹配，
+/// 夹在中间的那段必须是个（有限的）数字。对不上、或中间不是数字时为 None
+pub fn captured_number(pattern: &str, text: &str, name: &str) -> Option<f64> {
+    let mark = format!("<{name}>");
+    let at = pattern.find(&mark)?;
+    let (before, after) = (&pattern[..at], &pattern[at + mark.len()..]);
+    let bounds: Vec<usize> = text.char_indices().map(|(at, _)| at).chain(std::iter::once(text.len())).collect();
+    for &start in &bounds {
+        if !wildcard_match(before, &text[..start]) {
+            continue;
+        }
+        for &end in bounds.iter().filter(|&&end| end >= start) {
+            if wildcard_match(after, &text[end..]) {
+                // 只要有限的数：NaN、inf 这类也解析得出来，但不是电压
+                if let Ok(number) = text[start..end].parse::<f64>() {
+                    if number.is_finite() {
+                        return Some(number);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 行块切分：首格为空的行是分隔行；`trim` 为真时，只含空白的文本格也算
 pub fn blank_first_cell(grid: &Grid, row: usize, trim: bool) -> bool {
     match grid.cell(row, 0) {
@@ -162,6 +187,27 @@ mod tests {
         assert!(wildcard_match("a*b*c", "aXXbYYbZZc"));
         assert!(!wildcard_match("a*b*c", "aXXbYYbZZ"));
         assert!(wildcard_match("", ""));
+    }
+
+    /// 通配里的捕获：`<u>` 夹在前后两段通配之间，中间那段必须是数字
+    #[test]
+    fn captured_number_in_a_glob() {
+        assert_eq!(captured_number("P <u>V", "P 3.00V", "u"), Some(3.0));
+        // 带 `*` 的通配：10 V 起设备起的文件名里没有那个空格
+        assert_eq!(captured_number("P*<u>V", "P10.00V", "u"), Some(10.0));
+        assert_eq!(captured_number("*spec_<u>", "D1_spec_-1.5", "u"), Some(-1.5));
+        // 文件名里别的数字不算：前缀是字面文字
+        assert_eq!(captured_number("D1_P<u>V", "D1_P3.00V", "u"), Some(3.0));
+        // 中间不是数字、或前后对不上
+        assert_eq!(captured_number("P <u>V", "P xV", "u"), None);
+        // 解析得出来但不是有限的数：不算电压
+        assert_eq!(captured_number("P <u>V", "P NaNV", "u"), None);
+        assert_eq!(captured_number("P <u>V", "P infV", "u"), None);
+        assert_eq!(captured_number("P <u>V", "Q 3.00V", "u"), None);
+        assert_eq!(captured_number("P 3.00V", "P 3.00V", "u"), None);
+        assert_eq!(captured_number("P <u>V", "P 3.00", "u"), None);
+        // 没有这个占位符
+        assert_eq!(captured_number("P *V", "P 3.00V", "u"), None);
     }
 
     #[test]

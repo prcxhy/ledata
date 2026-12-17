@@ -186,7 +186,7 @@ impl fmt::Display for Stop {
 }
 
 /// 不影响结果、但要告诉用户的事
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
     /// 光谱文件（或与器件配对的光谱网格）缺失；文案可由配置覆盖
     SpectraMissing(String),
@@ -194,6 +194,8 @@ pub enum Notice {
     SpectraUnreadable(String),
     /// 光谱存在但对不上（行数、列数、波长轴）；文案可由配置覆盖
     SpectraMismatch(String),
+    /// 逐点光谱文件缺了几个电压点：这些电压点的光谱留 0
+    SpectraPointsMissing { points: Vec<f64> },
     /// 器件多于配置的槽位数，多出的已跳过
     SlotsOverflow { count: usize },
     /// 同一次打开里不同的片子叫同一个名字（片名取自文件名的片子不合并）
@@ -205,7 +207,7 @@ pub enum Notice {
 impl Notice {
     pub fn stage(&self) -> Stage {
         match self {
-            Notice::SpectraMissing(_) | Notice::SpectraUnreadable(_) | Notice::SpectraMismatch(_) => Stage::Spectra,
+            Notice::SpectraMissing(_) | Notice::SpectraUnreadable(_) | Notice::SpectraMismatch(_) | Notice::SpectraPointsMissing { .. } => Stage::Spectra,
             Notice::SlotsOverflow { .. } => Stage::Slots,
             Notice::ChipNameDuplicate { .. } => Stage::ChipName,
             Notice::ConfigInvalid { .. } => Stage::Config,
@@ -217,6 +219,12 @@ impl Notice {
         match self {
             Notice::SpectraMissing(text) | Notice::SpectraUnreadable(text) | Notice::SpectraMismatch(text) => {
                 format!("{stem} {text}")
+            }
+            // 最多列 5 个电压值，多的用省略号
+            Notice::SpectraPointsMissing { points } => {
+                let listed = points.iter().take(5).map(|point| format!("{point} V")).collect::<Vec<_>>().join("、");
+                let more = if points.len() > 5 { " …" } else { "" };
+                format!("{stem} 有 {} 个电压点没有光谱文件：{listed}{more}", points.len())
             }
             Notice::SlotsOverflow { count } => format!("{stem} 配置槽位数不足，多余数据已跳过（{count} 个器件）"),
             Notice::ChipNameDuplicate { name, count } => format!("有 {count} 个片子都叫 \"{name}\"：是不同的片子，没有合并"),
@@ -297,6 +305,10 @@ mod tests {
         let duplicate = Notice::ChipNameDuplicate { name: "PEQE".into(), count: 3 };
         assert_eq!(duplicate.stage(), Stage::ChipName);
         assert_eq!(render(&[duplicate], "x").as_deref(), Some("有 3 个片子都叫 \"PEQE\"：是不同的片子，没有合并"));
+        let missing = Notice::SpectraPointsMissing { points: vec![2.6, 2.8, 3.0] };
+        assert_eq!(missing.text("c1"), "c1 有 3 个电压点没有光谱文件：2.6 V、2.8 V、3 V");
+        let many = Notice::SpectraPointsMissing { points: (0..7).map(|i| i as f64).collect() };
+        assert!(many.text("c1").ends_with("：0 V、1 V、2 V、3 V、4 V …"));
         assert_eq!(Notice::ConfigInvalid { file: "a.json".into(), reason: "未知字段 foo".into() }.text("c1"), "配置文件 a.json 有错，已忽略：未知字段 foo");
         assert_eq!(Notice::ConfigInvalid { file: "a.json".into(), reason: String::new() }.stage(), Stage::Config);
     }

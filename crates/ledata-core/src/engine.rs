@@ -207,9 +207,9 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
         grid.height().checked_sub(data_start).ok_or(Stop::HeaderBeyondGrid { header: Some(data_start), height: grid.height() })?;
         blocks.extend(layout_blocks(grid, index, data_start, header_last, perf)?);
     }
-    let (spectra, spectra_file) = Spectra::open(&cfg.spectra, grids, &perf_grids, ctx, &chip_name)?;
+    let (spectra, spectra_files) = Spectra::open(&cfg.spectra, grids, &perf_grids, ctx, &chip_name)?;
     // 与器件按序配对的光谱网格（同文件容器）：器件名可能取自它们；其他容器没有
-    let paired_grids: Vec<&Grid> = match (&cfg.spectra.container, cfg.spectra.device_split.kind) {
+    let paired_grids: Vec<&Grid> = match (&cfg.spectra.container, cfg.spectra.split_kind()) {
         (Container::SameFileGrids { from_index }, DeviceSplitKind::PerGrid) => grids.iter().skip(*from_index).collect(),
         _ => Vec::new(),
     };
@@ -332,6 +332,20 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
                 }
             }
         }
+        // 每个电压点一个文件：按电压值对齐到器件的电压点上
+        Spectra::PerPoint { tables, notices: found, spec } => {
+            notices = found.clone();
+            if tables.is_empty() {
+                // 一个文件都没读出来：读不出、对不上的提示已经在了；连文件都没找到时按缺失处理
+                if !notices.iter().any(|notice| matches!(notice, Notice::SpectraUnreadable(_) | Notice::SpectraMismatch(_))) {
+                    notices = vec![Notice::SpectraMissing(spec.missing_text().to_string())];
+                }
+            } else {
+                for draft in drafts.iter_mut() {
+                    store_points(draft, tables, spec, &mut notices);
+                }
+            }
+        }
     }
 
     // 空器件过滤必须在电压截断之前（与旧实现一致）
@@ -376,7 +390,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
         group,
         warning: status::render(&notices, &ctx.stem),
         notices,
-        spectra_files: spectra_file.into_iter().collect(),
+        spectra_files,
     })
 }
 
@@ -630,6 +644,13 @@ fn name_unusable(raw: &str, spec: &DeviceName) -> Stop {
 /// 一张光谱表的数值行
 type Table = Vec<Vec<f64>>;
 
+/// 逐点光谱的一个文件：从文件名里取出的电压、波长轴、各波长上的强度
+struct PointTable {
+    voltage: f64,
+    wavelength: Vec<f64>,
+    values: Vec<f64>,
+}
+
 /// 已定位的光谱来源
 enum Spectra<'a> {
     None,
@@ -638,42 +659,45 @@ enum Spectra<'a> {
     /// 全部器件共一张表：独立文件，或同一张网格里的一个区域。
     /// table 为 None 表示整份光谱不可用，这时 notice 一定有值
     OneTable { table: Option<Table>, notice: Option<Notice>, spec: &'a SpectraSpec },
+    /// 每个电压点一个文件：读出来的各张单点表，以及读不出的文件的提示
+    PerPoint { tables: Vec<PointTable>, notices: Vec<Notice>, spec: &'a SpectraSpec },
 }
 
 impl<'a> Spectra<'a> {
-    /// 返回 (光谱来源, 当作光谱读过的文件)。后者只有独立文件容器才有
-    fn open(spec: &'a SpectraSpec, grids: &'a [Grid], perf_grids: &[Cow<'_, Grid>], ctx: &FileContext, chip_name: &str) -> Result<(Self, Option<PathBuf>), NotApplicable> {
+    /// 返回 (光谱来源, 当作光谱读过的文件)。后者只有独立文件的容器才有
+    fn open(spec: &'a SpectraSpec, grids: &'a [Grid], perf_grids: &[Cow<'_, Grid>], ctx: &FileContext, chip_name: &str) -> Result<(Self, Vec<PathBuf>), NotApplicable> {
         let data_start_row = spec.coordinate.data_start_row;
         // 各器件各一张表；不按网格分时，第一张表装全部器件
         let split = |tables: Vec<Option<Table>>| {
             let rows = uniform_rows(&tables, data_start_row);
-            if spec.device_split.kind == DeviceSplitKind::PerGrid {
+            if spec.split_kind() == DeviceSplitKind::PerGrid {
                 Spectra::PerGrid { tables, rows, spec }
             } else {
                 Spectra::OneTable { table: tables.into_iter().next().flatten(), notice: None, spec }
             }
         };
-        let (spectra, file) = match &spec.container {
-            Container::None => (Spectra::None, None),
-            Container::SameFileGrids { from_index } => (split(grids.iter().skip(*from_index).map(|grid| Some(grid_numbers(grid))).collect()), None),
+        let (spectra, files) = match &spec.container {
+            Container::None => (Spectra::None, Vec::new()),
+            Container::SameFileGrids { from_index } => (split(grids.iter().skip(*from_index).map(|grid| Some(grid_numbers(grid))).collect()), Vec::new()),
             // 光谱与性能同在一张网格里，占右下角的一个区域
             Container::SameGridRegion { start_row, start_column } => {
-                (split(perf_grids.iter().map(|grid| Some(region_numbers(grid, *start_row, *start_column))).collect()), None)
+                (split(perf_grids.iter().map(|grid| Some(region_numbers(grid, *start_row, *start_column))).collect()), Vec::new())
             }
             Container::ExternalFile { reader } => {
                 let Located { tables, notice, file } = open_external(spec, reader, ctx, chip_name)?;
                 // 整份光谱不可用（找不到文件、读不出）时提示文案已经定好，按"一张表"带回；
                 // 否则分节的文本文件一节一个器件，不分节的整份是一张表
-                let spectra = if notice.is_some() || spec.device_split.kind != DeviceSplitKind::PerGrid {
+                let spectra = if notice.is_some() || spec.split_kind() != DeviceSplitKind::PerGrid {
                     Spectra::OneTable { table: tables.into_iter().next().flatten(), notice, spec }
                 } else {
                     let rows = uniform_rows(&tables, data_start_row);
                     Spectra::PerGrid { tables, rows, spec }
                 };
-                (spectra, file)
+                (spectra, file.into_iter().collect())
             }
+            Container::ExternalPerPoint { reader } => open_per_point(spec, reader, ctx, chip_name)?,
         };
-        Ok((spectra, file))
+        Ok((spectra, files))
     }
 }
 
@@ -744,8 +768,8 @@ impl Groups {
 /// 波长轴一个点都没有、行数或列数不等于"器件数 × 每器件点数"、不够波长窗口，都算不匹配
 fn table_groups(spec: &SpectraSpec, rows: &[Vec<f64>], devices: usize, points: usize) -> Option<Groups> {
     let coord = spec.coordinate;
-    let single = spec.device_split.kind == DeviceSplitKind::Single;
-    let group = match spec.device_split.group_size {
+    let single = spec.split_kind() == DeviceSplitKind::Single;
+    let group = match spec.device_split.as_ref().and_then(|split| split.group_size) {
         Some(GroupSize::VoltagePoints) => points,
         Some(GroupSize::Fixed(n)) => n,
         // single 表示整张表就是一个器件，不必写 group_size
@@ -813,27 +837,36 @@ struct Located {
     file: Option<PathBuf>,
 }
 
+/// 按定位方式在数据文件所在目录里找光谱文件，按文件名排序。
+/// 通配里有捕获 `<u>`（逐点光谱）时，匹配得上且 `<u>` 处是数字才算
+fn locate_hits<'a>(locate: &Locate, ctx: &FileContext<'a>, chip_name: &str) -> Result<Vec<&'a DirEntry>, NotApplicable> {
+    let mut hits: Vec<&DirEntry> = ctx
+        .dir
+        .iter()
+        .filter(|entry| {
+            let stem = stem_of(&entry.file_name);
+            let located = match locate.strategy {
+                Strategy::NamePattern => {
+                    let pattern = locate.stem_glob.as_deref().unwrap_or_default().replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
+                    if pattern.contains("<u>") { ops::captured_number(&pattern, &stem, "u").is_some() } else { ops::wildcard_match(&pattern, &stem) }
+                }
+                // 与数据文件同主干、扩展名不同的文件；数据文件自己不算
+                Strategy::SameStem => stem == ctx.stem && entry.path != ctx.path,
+            };
+            located && has_extension(&locate.extensions, &entry.file_name)
+        })
+        .collect();
+    hits.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(hits)
+}
+
 fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<Located, NotApplicable> {
     let locate = spec.locate.as_ref().ok_or(Stop::SpectraSetupInvalid)?;
     if !matches!(reader, FileReader::Text(_)) {
         return Err(Stop::SpectraSetupInvalid);
     }
     // 同一芯片有多个匹配时取文件名排序后的第一个（对照表 D11）
-    let mut hits: Vec<&DirEntry> = ctx.dir
-        .iter()
-        .filter(|entry| {
-            let located = match locate.strategy {
-                Strategy::NamePattern => {
-                    let pattern = locate.stem_glob.as_deref().unwrap_or_default().replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
-                    ops::wildcard_match(&pattern, &stem_of(&entry.file_name))
-                }
-                // 与数据文件同主干、扩展名不同的文件；数据文件自己不算
-                Strategy::SameStem => stem_of(&entry.file_name) == ctx.stem && entry.path != ctx.path,
-            };
-            located && has_extension(&locate.extensions, &entry.file_name)
-        })
-        .collect();
-    hits.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    let hits = locate_hits(locate, ctx, chip_name)?;
 
     let failed = |notice: Notice, file: Option<PathBuf>| Located { tables: Vec::new(), notice: Some(notice), file };
     let Some(entry) = hits.first() else {
@@ -856,6 +889,104 @@ fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chi
 fn has_extension(allowed: &[String], file_name: &str) -> bool {
     allowed.is_empty()
         || Path::new(file_name).extension().and_then(|e| e.to_str()).is_some_and(|ext| allowed.iter().any(|a| a.eq_ignore_ascii_case(ext)))
+}
+
+/// 每个电压点一个文件：按通配（其中的 `<u>` 是电压）找出全部文件，逐个读成"只有一个电压点"的光谱表。
+/// 返回光谱来源，以及读过的全部文件——它们都是附属文件，目录模式下不再当主数据文件
+fn open_per_point<'a>(spec: &'a SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<(Spectra<'a>, Vec<PathBuf>), NotApplicable> {
+    let locate = spec.locate.as_ref().ok_or(Stop::SpectraSetupInvalid)?;
+    if !matches!(reader, FileReader::Text(_)) || locate.stem_glob.is_none() {
+        return Err(Stop::SpectraSetupInvalid);
+    }
+    let pattern = locate.stem_glob.as_deref().unwrap_or_default().replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
+    let mut files = Vec::new();
+    let mut tables = Vec::new();
+    let mut notices: Vec<Notice> = Vec::new();
+    // 同一种提示只记一条（读不出的文件可能有好几个）
+    let note = |notices: &mut Vec<Notice>, notice: Notice| {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    };
+    for entry in locate_hits(locate, ctx, chip_name)? {
+        files.push(entry.path.clone());
+        let grids = match reader::read_grids(reader, &entry.path) {
+            Ok(grids) => grids,
+            // 读不出来（含按配置的编码解不出）按读不了处理（对照表 D1）
+            Err(_) => {
+                note(&mut notices, Notice::SpectraUnreadable(spec.unreadable_text().to_string()));
+                continue;
+            }
+        };
+        let Some(voltage) = ops::captured_number(&pattern, &stem_of(&entry.file_name), "u") else { continue };
+        match read_point(spec, grids.first()) {
+            Some((wavelength, values)) => tables.push(PointTable { voltage, wavelength, values }),
+            // 结构对不上（含文件里没有任何数据行）
+            None => note(&mut notices, Notice::SpectraMismatch(spec.mismatch_text().to_string())),
+        }
+    }
+    Ok((Spectra::PerPoint { tables, notices, spec }, files))
+}
+
+/// 一个逐点文件的结构核对与取数范围：相当于"一个器件、一个电压点"的表
+fn point_range(spec: &SpectraSpec, table: &Table) -> Option<(Range<usize>, Range<usize>)> {
+    let coord = spec.coordinate;
+    let width = table.iter().map(Vec::len).max().unwrap_or(0);
+    let (wavelength_len, device_len) = match spec.axis {
+        // 波长轴在某一行；其后应当只有一行数据
+        Axis::RowsVoltage => {
+            let axis = coord.axis_row?;
+            (table.get(axis).map_or(0, |row| row.len().saturating_sub(coord.skip_fields)), table.len().saturating_sub(coord.data_start_row))
+        }
+        // 每一行是一个波长点；波长在首列，其后只有一列强度
+        Axis::RowsWavelength => (table.len().saturating_sub(coord.data_start_row), width.saturating_sub(coord.skip_fields)),
+    };
+    // 波长轴一个点都没有、电压点多于一个、不够波长窗口：结构对不上
+    if wavelength_len == 0 || device_len != 1 || spec.window.is_some_and(|w| wavelength_len < w.end) {
+        return None;
+    }
+    Some(Groups { first_row: coord.data_start_row, group: 1, width, rows: table.len() }.device(spec, 0))
+}
+
+/// 一个逐点文件读成单点光谱（波长轴、各波长上的强度）；结构对不上时为 None
+fn read_point(spec: &SpectraSpec, grid: Option<&Grid>) -> Option<(Vec<f64>, Vec<f64>)> {
+    let table = text_table(grid?);
+    let (row_range, cols) = point_range(spec, &table)?;
+    // 行 = 波长点时输出全部波长行（只有一列强度）；行 = 电压点时只有 1 行
+    let rows_out = match spec.axis {
+        Axis::RowsWavelength => row_range.len(),
+        Axis::RowsVoltage => 1,
+    };
+    let (wavelength, values) = extract(spec, &table, row_range, cols, rows_out);
+    Some((wavelength, values.into_iter().next().unwrap_or_default()))
+}
+
+/// 逐点光谱挂到器件上：每个文件归到数值最接近的电压点上（容差之内），光谱的行与器件的电压点一一对应。
+/// 没有文件的电压点光谱留 0，并记一条提示。波长轴以第一个读出的文件为准，各文件的点数向它看齐
+/// （短的补 0、长的截断），`window` 照常裁
+fn store_points(draft: &mut Draft, tables: &[PointTable], spec: &SpectraSpec, notices: &mut Vec<Notice>) {
+    let points = &draft.device.u;
+    let tolerance = spec.point_tolerance(points);
+    let width = tables[0].values.len();
+    let mut rows: Vec<Vec<f64>> = vec![vec![0.0; width]; points.len()];
+    let mut missing = Vec::new();
+    for (index, &point) in points.iter().enumerate() {
+        let distance = |table: &PointTable| (table.voltage - point).abs();
+        let nearest = tables.iter().min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        match nearest {
+            // 两个文件离得一样近时取排在前面的那个
+            Some(table) if distance(table) <= tolerance => {
+                let used = table.values.len().min(width);
+                rows[index][..used].copy_from_slice(&table.values[..used]);
+            }
+            _ => missing.push(point),
+        }
+    }
+    draft.has_spectra = true;
+    store(draft, spec, tables[0].wavelength.clone(), rows);
+    if !missing.is_empty() {
+        notices.push(Notice::SpectraPointsMissing { points: missing });
+    }
 }
 
 #[cfg(test)]

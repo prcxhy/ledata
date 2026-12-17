@@ -79,7 +79,7 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 5. **四个字段**：`fields`；单位与 LEData 口径不同的，写 `unit_scale`（EQE 是小数、电流密度是 A/cm² 这类情况）。
 6. **器件名与编号**：`device_name`、`site_number`（来源可以是表格里的内容、目录名或文件名主干）。
 7. **槽位**：`device_slots`。
-8. **光谱**：`spectra`。
+8. **光谱**：`spectra`。同文件的直接配；独立文件时一个片子一个文件的用 `external_file`（光谱文件写进 `files.exclude`），每个电压点一个文件的用 `external_per_point`（通配里用 `<u>` 标出电压）。
 9. **附加规则**：`match`（见下一行）、`variants`、`empty_filter`、`transforms`。
    - `match` 建议写上：引擎不检查"读出来的数据像不像话"，按列号取字段、整张表又算一个器件的配置几乎什么表都能"读出来"。用 `grid_width`（列数）这类特征把别的文件挡在「格式识别」这一步。
    - `priority` 不要轻易加：它让这份配置排到内置配置前面，加了就必须做 ⑥ 的第 5 步。
@@ -116,7 +116,7 @@ c1 表格的格式不受支持
 3. 不带 `--config` 复测：`ledata-cli.exe "<样例文件>" --debug`。看 `由 … 读出` 那一行：
    - 是你的配置：继续第 4 步；
    - 是别的配置（多半是内置的）：它排在你前面。先收窄你的 `files.include`，别和它抢同一批文件名；确实要排到前面时才给配置加 `"priority": 1`，加完必须做第 5 步。
-4. 整个目录测一遍：`ledata-cli.exe "<样例目录>"`，看 `warnings` 和 `errors`。目录里不属于这种格式的文件（如按电压拆开的光谱文件）会被别的配置逐个尝试并报错，这不影响你的配置，但要在 ⑦ 告诉用户。
+4. 整个目录测一遍：`ledata-cli.exe "<样例目录>"`，看 `warnings` 和 `errors`。目录里不属于这种格式的文件（如设备的日志）会被别的配置逐个尝试并报错，这不影响你的配置，但要在 ⑦ 告诉用户。配置里配了的光谱文件（`external_file`、`external_per_point`）不会：读过主数据文件之后它们就是附属文件。
 5. **确认没有抢别的格式的文件**（装好之后才能做，必须做）。挑几个不是这种格式的文件各读一次，加 `--debug`：同目录里的其他文件、以前能读的文件；你的配置认 `.txt` 的话，至少拿一个内置文本格式的 `.txt`。它们应该仍由原来的配置读出，或者报"格式不受支持"。**`由 <你的配置> 读出` 出现在这样的文件上就是抢了**：数据会被按错误的列读出来，一个错都不报。回头收窄 `files.include`、给 `match` 加条件、必要时去掉 `priority`，改到不抢为止。
 
 ### ⑦ 收尾
@@ -125,7 +125,7 @@ c1 表格的格式不受支持
 
 - 配置文件在哪、叫什么；想停用就删掉这个文件；
 - 请用户在 LEData App 里"打开文件 / 打开文件夹"验证一遍 Mapping 和曲线；
-- 数据目录里还有别的文本文件（例如按电压拆开的光谱文件）时，"打开文件夹"会把它们都试一遍并逐个提示"格式不受支持"：改用"打开文件"只开主数据文件，或把主数据文件单独放一个目录；
+- 数据目录里还有别的文本文件（例如设备的日志、没有适配的光谱文件）时，"打开文件夹"会把它们都试一遍并逐个提示"格式不受支持"：改用"打开文件"只开主数据文件，或把主数据文件单独放一个目录。配置里配了的光谱文件（含每个电压一个文件的）不算在内，打开文件夹不会再去试它们；
 - 以后格式再变，把新的样例发给你，改这份配置就行。
 
 ## 配置规范
@@ -335,14 +335,19 @@ c1 表格的格式不受支持
 | `same_file_grids` + `from_index` | 同一个文件里，从第 `from_index` 个网格起每个网格一张光谱表，与器件按序配对 | 器件布局不能是 `per_grid` |
 | `same_grid_region` + `start_row`、`start_column` | 与性能同一张网格里，从该坐标起的右下角区域（末尾整行、整列为空的不算）。每网格一个器件时各器件网格里各有一块；否则整块区域装着全部器件 | `layout = per_grid` 时 `device_split` 用 `per_grid`，否则用 `per_row_group` / `per_column_group` / `single` |
 | `external_file` + `reader` | 独立的**文本**文件，用 `locate` 找。读取器分节且 `device_split = per_grid` 时一节一个器件，否则整个文件是一张表 | `reader.kind` 必须是 `text`；必须给 `locate` |
+| `external_per_point` + `reader` | **每个电压点一个**文本文件（如 `P 3.00V.txt`），用 `locate` 找出全部文件，各文件按电压值对齐到器件的电压点上。每个文件是一张"只有一个电压点"的光谱表，`axis` / `coordinate` 的规则同上 | `reader.kind` 必须是 `text`；`locate.strategy` 是 `name_pattern`，通配里用 `<u>` 标出电压；性能布局是 `whole_grid`（一个文件一个器件）；不写 `device_split` |
 
-**`locate`**（只有 `external_file` 需要）——在数据文件所在目录里找：
+**通配里的捕获 `<u>`**（只有 `external_per_point` 用）：`{stem}`、`{chip}` 是把数据文件的名字代进通配；`<u>` 反过来，是从光谱文件名里取出一个数字，它就是这个文件的电压。`"stem_glob": "P*<u>V"` 匹配 `P 3.00V`、`P10.00V`，电压取 3、10。通配照设备实际起的文件名写：不变的部分（字母、空格）照写，会变的部分用 `*`；`<u>` 处不是数字的文件不算。`<`、`>` 在 Windows 文件名里非法，不会和字面文字混淆。多个文件的电压按**数值**归到最接近的电压点上，不受文件名排序的影响。
+
+**`locate`**（`external_file`、`external_per_point` 需要）——在数据文件所在目录里找：
 
 | 字段 | 说明 |
 | --- | --- |
-| `strategy` + `stem_glob` | `name_pattern`：按文件名主干匹配通配，`{stem}` 是数据文件的主干、`{chip}` 是芯片名。多个匹配取文件名排序后的第一个 |
+| `strategy` + `stem_glob` | `name_pattern`：按文件名主干匹配通配，`{stem}` 是数据文件的主干、`{chip}` 是芯片名。`external_file` 下多个匹配取文件名排序后的第一个；`external_per_point` 下全部都要 |
 | `strategy` + `extensions` | `same_stem`：与数据文件同主干、扩展名不同的文件。必须给 `extensions` |
 | `extensions` | 可选。光谱文件的扩展名，`name_pattern` 下为空表示不限 |
+
+**`align`**（可选，写出来让配置显式）：`device` 只有 `order`——器件与光谱表按顺序配对；`voltage` 写 `order`（默认，按顺序）或 `by_u_value`（按电压值，只有 `external_per_point` 用，也是它的默认值，不必写）。按电压值对齐时的容差：默认是相邻电压点最小间距的一半，可用 `tolerance` 改（单位 V）；不足 2 个电压点、或各电压点都挤在一处时等于要求相等。
 
 **`axis`** 与 **`coordinate`**——表里行是什么：
 
@@ -364,9 +369,11 @@ c1 表格的格式不受支持
 
 一器件一张表时：行数以第一张非空表为准，矮的补 0、高的截断；器件没有配对的表时该器件没有光谱。全部器件共一张表时会核对结构：波长轴非空、行（或列）数等于"器件数 × 每器件点数"、波长点数够 `window`——对不上就整份按"不匹配"处理（全部器件没有光谱），性能数据不受影响。
 
+逐点光谱文件（`external_per_point`）：每个器件的光谱行与它的电压点一一对应。某个电压点在容差内没有文件时，那一行留 0，并提示有几个电压点缺文件；一个文件都没有时按"缺失"处理，读不出、结构不对的文件按"读不出""不匹配"处理（各只提示一次）。波长轴以第一个读出的文件为准，各文件长短不一时短的补 0、长的截断。**读过的光谱文件算附属文件**：打开文件夹时不会再把它们当成主数据文件去试别的配置。
+
 **`window`**：`[起, 止)`，对波长轴取的下标范围，输出只保留这一段；不足时取到末尾。
 
-**`check.warnings`**：三种提示的文案 `missing`、`mismatch`、`unreadable`（`unreadable` 没给时与 `missing` 同文案）。`check.rows_equal: "devices_times_points"` 只是写出来让配置显式，引擎始终做这项核对。
+**`check.warnings`**：三种提示的文案 `missing`、`mismatch`、`unreadable`（`unreadable` 没给时与 `missing` 同文案）。`check.rows_equal: "devices_times_points"` 只是写出来让配置显式，引擎始终做这项核对；逐点光谱文件用不到它。
 
 ### `device_slots`——槽位
 
@@ -429,17 +436,22 @@ c1 表格的格式不受支持
 | `performance.unit_scale.u` / `.j` / `.luminance` / `.eqe` | 换算系数必须是有限的正数 |
 | `device_slots.mapping` | `site_minus_1` 需要 `site_number` 给出编号（`rest_char`、`rest_number`） |
 | `spectra.container` | `layout = per_grid` 时光谱不能再取自 `same_file_grids`，改用 `same_grid_region` 或 `external_file` |
-| `spectra.container.reader` | `external_file` 里只能放文本读取器（`kind = text`） |
-| `spectra.locate` | `external_file` 必须给 `locate` |
-| `spectra.locate.stem_glob` | `name_pattern` 必须给 `stem_glob` |
+| `spectra.container` | `external_per_point` 只支持 `layout = whole_grid`（一个文件一个器件）的性能布局 |
+| `spectra.container.reader` | `external_file`、`external_per_point` 里只能放文本读取器（`kind = text`） |
+| `spectra.locate` | `external_file`、`external_per_point` 必须给 `locate` |
+| `spectra.locate.stem_glob` | `name_pattern` 必须给 `stem_glob`；`external_per_point` 的通配里要有且只有一个 `<u>`，别的 `<…>` 占位符不认识 |
 | `spectra.locate.extensions` | `same_stem` 必须给 `extensions` |
 | `spectra.container.reader.sections` | 光谱按 `per_grid` 切分时读取器要能分节 |
-| `spectra.device_split` | `same_grid_region`：`per_grid` 布局用 `per_grid`，否则用 `per_row_group` / `per_column_group` / `single` |
+| `spectra.device_split` | `same_grid_region`：`per_grid` 布局用 `per_grid`，否则用 `per_row_group` / `per_column_group` / `single`；`external_per_point` 不能写 |
 | `spectra.coordinate.axis_row` | `rows_voltage` 必须给 |
 | `spectra.coordinate.axis_column` | `rows_wavelength` 必须给 |
 | `spectra.device_split` | `per_column_group` 要 `axis = rows_wavelength`；`per_row_group` 要 `axis = rows_voltage` |
 | `spectra.device_split.group_size` | `per_row_group` / `per_column_group` 必须给 |
 | `spectra.window` | 终点不能小于起点 |
+| `spectra.check.rows_equal` | `external_per_point` 不能写 |
+| `spectra.align.device` | 只能写 `order` |
+| `spectra.align.voltage` | `by_u_value` 只用于 `external_per_point`，它也不能写 `order` |
+| `spectra.align.tolerance` | 只有 `external_per_point` 用得到；必须是有限的正数（V） |
 
 ## 完整示例
 
@@ -654,6 +666,57 @@ D2,3.0,0.25,2.5,3.5
 }
 ```
 
+### 示例 7：每个器件一个目录，光谱每个电压一个文件（目录层级 + 逐点光谱 + 单位换算）
+
+一类常见的数据组织：玻片目录下每个器件点一个子目录，里面是性能数据 `PEQE.txt`（制表符、首行表头），以及每个电压一个光谱文件 `P 3.00V.txt`（10 V 起没有那个空格，如 `P10.00V.txt`；首行是色度信息，之后每行"波长<TAB>强度"）。性能表的电流密度是 A/cm²。
+
+性能文件 `Wafer-1\D1\PEQE.txt`（片段）：
+
+```tsv
+器件电压(V)	电流密度(A/cm2)	亮度(cd/m2)	外量子效率(%)	CIEx	CIEy	CCT(K)	CRI
+0	0	0	0	0	0	0	0
+1	0.001	10	2.5	0.3	0.3	3000	60
+2	0.002	20	3.5	0.3	0.3	3000	60
+```
+
+光谱文件 `P 1.00V.txt`（片段）：
+
+```txt
+CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
+380	0.1
+381	0.12
+```
+
+打开 `Wafer-1` 这一层时的配置：
+
+```json
+{
+  "name": "peqe-per-point",
+  "files": { "include": ["PEQE.txt"], "depth": 1 },
+  "reader": { "kind": "text", "delimiter": "\t", "encoding": "auto", "numbers": { "trim": true } },
+  "match": { "grid_width": 8 },
+  "chip_name": { "source": "dir_name", "up": 1 },
+  "performance": {
+    "layout": { "type": "whole_grid" },
+    "header": { "offset": 0, "size": 1 },
+    "fields": { "u": 0, "j": 1, "luminance": 2, "eqe": 3 },
+    "unit_scale": { "j": 1000 },
+    "transforms": ["clamp_nonneg", "eqe_gated_by_luminance"],
+    "device_name": { "source": "dir_name", "template": "{text}@{chip}" }
+  },
+  "spectra": {
+    "container": { "kind": "external_per_point", "reader": { "kind": "text", "delimiter": "\t", "encoding": "auto", "skip_lines": 1 } },
+    "locate": { "strategy": "name_pattern", "stem_glob": "P*<u>V", "extensions": ["txt"] },
+    "axis": "rows_wavelength",
+    "coordinate": { "axis_column": 0, "skip_fields": 1 }
+  },
+  "device_slots": { "count": "derive_blocks", "mapping": "order", "tags": "letters" },
+  "empty_filter": "absent_by_layout"
+}
+```
+
+结果：一片 `Wafer-1`，器件名取自目录名（`D1@Wafer-1`、`D2@Wafer-1`…）；每个器件的光谱行与它的电压点一一对应，拖到 1 V 看到的就是 `P 1.00V.txt`；电流密度换算成了 mA/cm²。只想让每个器件点各成一片时，把 `chip_name` 改成 `{ "source": "dir_name" }`、器件名改用 `{ "source": "constant", "template": "{tag}@{chip}" }`。几个器件点里有的没有光谱文件，会提示"`PEQE` 光谱文件缺失"，性能数据照常读。
+
 ## 做不到的事
 
 现阶段配置表达不了、遇到了要**如实告诉用户、不硬凑配置**的：
@@ -662,7 +725,7 @@ D2,3.0,0.25,2.5,3.5
 - **按正则分节 / 分隔**：器件块之间只认"首格为空"的行（以及重复的表头行）。
 - **每个器件一个 sheet、光谱又在同文件的其他 sheet**：`per_grid` 布局不能配 `same_file_grids`。
 - **光谱文件是电子表格**：独立的光谱文件只支持文本。
-- **一个器件的光谱分成多个文件**（例如每个电压一个文件）：独立的光谱文件只认"一个片子一个文件"，没有"多个文件拼成一张表"。遇到这种数据如实告诉用户：性能数据可以适配，光谱暂时读不了。
+- **逐点光谱的别的形态**：每个电压一个文件（`external_per_point`）只支持一个文件一个器件、电压写在文件名里。一个文件里装着多个器件的同电压光谱（文件名里要带器件名），或者电压只写在文件内容里，都读不了——遇到时如实告诉用户：性能数据可以适配，光谱暂时读不了。
 - **移动或改名用户的原始数据**：不要替用户做。目录组织和片名对不上时（例如每个器件一个子目录、片名却只能取自文件名），先说明几种写法，由用户决定要不要调整目录。
 - **多行合并的表头**：按表头文字找字段只看一行（紧挨块上方的行，或最后一个表头行）。
 - **合并单元格**：只有左上角那一格有值。
@@ -724,14 +787,15 @@ D2,3.0,0.25,2.5,3.5
 
 | 文案（`{主干}` 是数据文件的文件名主干） | 含义 | 改法 |
 | --- | --- | --- |
-| `{主干} 光谱文件缺失` | 没找到光谱文件，或器件没有配对的光谱表 | `locate` 的通配与扩展名；文件要在同一目录；光谱文件要写进 `files.exclude` <!-- Notice::SpectraMissing --> |
+| `{主干} 光谱文件缺失` | 没找到光谱文件，或器件没有配对的光谱表 | `locate` 的通配与扩展名；文件要在同一目录；`external_file` 的光谱文件要写进 `files.exclude` <!-- Notice::SpectraMissing --> |
 | `{主干} 光谱文件缺失`（找到了文件但读不出；默认与缺失同文案） | 读不出 | 光谱文件的编码、分隔符 <!-- Notice::SpectraUnreadable --> |
 | `{主干} 光谱文件不匹配` | 结构对不上：波长轴缺失、行 / 列数不等于"器件数 × 每器件点数"、不够波长窗口 | `axis`、`device_split`、`group_size`、`coordinate`、`window` <!-- Notice::SpectraMismatch --> |
+| `{主干} 有 {n} 个电压点没有光谱文件：2.6 V、2.8 V …` | 逐点光谱（`external_per_point`）有几个电压点在容差内没有文件，这些点的光谱留 0 | 光谱文件齐全吗；文件名里的电压与数据对得上吗；间距大时用 `align.tolerance` 放宽容差 <!-- Notice::SpectraPointsMissing --> |
 | `{主干} 配置槽位数不足，多余数据已跳过（{n} 个器件）` | 器件多于 `device_slots.count`，或编号超出槽位数 | 改 `count`，或用 `"derive_blocks"` <!-- Notice::SlotsOverflow --> |
 | `有 {n} 个片子都叫 "{x}"：是不同的片子，没有合并` | 同一次打开里有几个片子同名：片名取自文件名的不合并；或两个上级目录下各有一个同名的器件目录 | 要它们合成一片，让 `chip_name` 取自目录名（或目录名的一段），见"`chip_name`"一节 <!-- Notice::ChipNameDuplicate --> |
 | `配置文件 {文件名} 有错，已忽略：{原因}` | 配置目录里有一份配置加载失败，其余照常工作 | `--list-formats` 看原因，改好或删掉那个文件 <!-- Notice::ConfigInvalid --> |
 
-光谱的三种文案可以由配置的 `spectra.check.warnings` 改写，以配置里的为准。
+光谱的前三种文案可以由配置的 `spectra.check.warnings` 改写，以配置里的为准。
 
 ### 配置本身的错误
 

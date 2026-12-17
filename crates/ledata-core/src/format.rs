@@ -445,6 +445,9 @@ pub enum Container {
         start_column: usize,
     },
     ExternalFile { reader: FileReader },
+    /// 每个电压点一个独立的文本文件，文件名里带着电压（通配里的 `<u>`）；各文件按电压值对齐到器件的电压点上。
+    /// 每个文件是一张"只有一个电压点"的光谱表，轴向与坐标的规则与 `external_file` 相同
+    ExternalPerPoint { reader: FileReader },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -524,17 +527,25 @@ pub struct DeviceSplit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlignBy {
+    /// 按顺序：第 i 个对第 i 个
     #[default]
     Order,
+    /// 按电压值：各光谱的电压归到数值最接近的电压点上（目前只有逐点光谱文件用）
+    ByUValue,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Align {
+    /// 器件与光谱表怎么配对：不写或 `order`
     #[serde(default)]
-    pub device: AlignBy,
+    pub device: Option<AlignBy>,
+    /// 光谱的电压点怎么对齐：不写或 `order` 是按顺序；`by_u_value` 只用于逐点光谱文件（不写也是它）
     #[serde(default)]
-    pub voltage: AlignBy,
+    pub voltage: Option<AlignBy>,
+    /// 按电压值对齐时的容差（V）；不写时取相邻电压点最小间距的一半
+    #[serde(default)]
+    pub tolerance: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -572,7 +583,7 @@ pub struct Check {
     pub warnings: WarnTexts,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpectraSpec {
     #[serde(default)]
@@ -580,14 +591,31 @@ pub struct SpectraSpec {
     pub locate: Option<Locate>,
     #[serde(default)]
     pub axis: Axis,
+    /// 表怎么切给各器件；不写时每个光谱网格（或文本的一节）是一个器件
     #[serde(default)]
-    pub device_split: DeviceSplit,
-    /// 只接受按顺序对齐；写出来是为了让配置显式
+    pub device_split: Option<DeviceSplit>,
+    /// 只接受按顺序对齐；写出来是为了让配置显式。逐点光谱文件（`external_per_point`）按电压值对齐
     pub align: Option<Align>,
     #[serde(default)]
     pub coordinate: Coordinate,
     pub window: Option<Window>,
     pub check: Option<Check>,
+}
+
+impl SpectraSpec {
+    /// 表怎么切给各器件
+    pub fn split_kind(&self) -> DeviceSplitKind {
+        self.device_split.as_ref().map_or(DeviceSplitKind::PerGrid, |split| split.kind)
+    }
+
+    /// 逐点光谱按电压值对齐的容差：配置给了就用配置的；否则取相邻电压点最小间距的一半，
+    /// 不足 2 个点、或相邻电压点没有间距时等于要求相等（留 1e-6 的误差）
+    pub fn point_tolerance(&self, u: &[f64]) -> f64 {
+        if let Some(tolerance) = self.align.and_then(|align| align.tolerance) {
+            return tolerance;
+        }
+        u.windows(2).map(|pair| (pair[0] - pair[1]).abs()).filter(|gap| *gap > 0.0).min_by(f64::total_cmp).map_or(1e-6, |gap| gap / 2.0)
+    }
 }
 
 impl SpectraSpec {
@@ -836,6 +864,20 @@ fn check_template(path: &str, template: &str) -> Result<(), ConfigError> {
     }
 }
 
+/// 通配里 `<u>` 之外的占位符（如 `<device>`）：有就返回它
+fn other_placeholder(pattern: &str) -> Option<&str> {
+    let mut rest = pattern;
+    while let Some(at) = rest.find('<') {
+        let end = rest[at..].find('>')? + at;
+        let found = &rest[at..=end];
+        if found != "<u>" {
+            return Some(found);
+        }
+        rest = &rest[end + 1..];
+    }
+    None
+}
+
 // ---------- 配置本体 ----------
 
 /// 一份格式配置，对应一种表格格式
@@ -1004,7 +1046,7 @@ impl FormatConfig {
             Container::SameGridRegion { .. } => {
                 // 每个网格一个器件时，各器件的光谱在各自网格的区域里
                 let per_grid_layout = self.performance.layout.kind == LayoutKind::PerGrid;
-                if (spectra.device_split.kind == DeviceSplitKind::PerGrid) != per_grid_layout {
+                if (spectra.split_kind() == DeviceSplitKind::PerGrid) != per_grid_layout {
                     return Err("spectra.device_split：same_grid_region 容器——layout = per_grid（每个网格一个器件）时用 per_grid；否则整张区域装着全部器件，用 per_row_group、per_column_group 或 single".into());
                 }
             }
@@ -1029,14 +1071,63 @@ impl FormatConfig {
                     }
                 }
                 // 独立文件一节一个器件时，读取器得先把文件分节
-                if spectra.device_split.kind == DeviceSplitKind::PerGrid && matches!(reader, FileReader::Text(TextOptions { sections: Sections::None, .. })) {
+                if spectra.split_kind() == DeviceSplitKind::PerGrid && matches!(reader, FileReader::Text(TextOptions { sections: Sections::None, .. })) {
                     return Err("spectra.container.reader.sections：光谱按 per_grid 切分（一节一个器件）时，读取器要能把文件分节，例如 { \"split\": \"blank_line\" }".into());
                 }
+            }
+            Container::ExternalPerPoint { reader } => {
+                if !matches!(reader, FileReader::Text(_)) {
+                    return Err("spectra.container.reader：external_per_point 里放的是文本文件（kind = text）".into());
+                }
+                reader.check("spectra.container.reader")?;
+                let Some(locate) = &spectra.locate else {
+                    return Err("spectra.locate：external_per_point 容器必须指定光谱文件的定位方式".into());
+                };
+                if locate.strategy != Strategy::NamePattern {
+                    return Err("spectra.locate.strategy：逐点光谱用 name_pattern 按文件名找，通配里用 <u> 标出电压".into());
+                }
+                let glob = locate.stem_glob.as_deref().unwrap_or_default();
+                if !glob.contains("<u>") {
+                    return Err("spectra.locate.stem_glob：逐点光谱要在通配里用 <u> 标出电压所在的数字，例如 \"P*<u>V\"".into());
+                }
+                if glob.matches("<u>").count() > 1 {
+                    return Err("spectra.locate.stem_glob：<u> 只能出现一次".into());
+                }
+                if let Some(other) = other_placeholder(glob) {
+                    return Err(format!("spectra.locate.stem_glob：不认识的占位符 {other}（目前只有 <u>，标出电压所在的数字）"));
+                }
+                if self.performance.layout.kind != LayoutKind::WholeGrid {
+                    return Err("spectra.container：external_per_point 目前只支持整张表一个器件（layout = whole_grid）的格式".into());
+                }
+                if spectra.device_split.is_some() {
+                    return Err("spectra.device_split：逐点光谱的每个文件只是一个器件的一个电压点，用不到切分".into());
+                }
+                if spectra.check.as_ref().is_some_and(|check| check.rows_equal.is_some()) {
+                    return Err("spectra.check.rows_equal：逐点光谱的每个文件只有一个电压点，用不到它".into());
+                }
+            }
+        }
+        // 对齐方式：只有逐点光谱按电压值对齐
+        let per_point = matches!(spectra.container, Container::ExternalPerPoint { .. });
+        if let Some(align) = &spectra.align {
+            if align.device == Some(AlignBy::ByUValue) {
+                return Err("spectra.align.device：器件只按顺序与光谱配对（order）".into());
+            }
+            match (per_point, align.voltage) {
+                (true, Some(AlignBy::Order)) => return Err("spectra.align.voltage：逐点光谱按电压值对齐，写 by_u_value 或者不写".into()),
+                (false, Some(AlignBy::ByUValue)) => return Err("spectra.align.voltage：by_u_value 只用于 external_per_point；其他容器按顺序对齐（order）".into()),
+                _ => {}
+            }
+            if !per_point && align.tolerance.is_some() {
+                return Err("spectra.align.tolerance：只有 external_per_point 用得到容差".into());
+            }
+            if align.tolerance.is_some_and(|tolerance| !(tolerance.is_finite() && tolerance > 0.0)) {
+                return Err("spectra.align.tolerance：容差必须是有限的正数（单位是 V）".into());
             }
         }
         // 没有光谱的配置，下面的都不必写
         if !matches!(spectra.container, Container::None) {
-            let kind = spectra.device_split.kind;
+            let kind = spectra.split_kind();
             // 轴向决定波长轴在哪一行或哪一列，也决定行代表什么
             match spectra.axis {
                 Axis::RowsVoltage => {
@@ -1057,7 +1148,7 @@ impl FormatConfig {
                 }
             }
             let grouped = matches!(kind, DeviceSplitKind::PerRowGroup | DeviceSplitKind::PerColumnGroup);
-            if grouped && spectra.device_split.group_size.is_none() {
+            if grouped && spectra.device_split.as_ref().and_then(|split| split.group_size).is_none() {
                 return Err("spectra.device_split.group_size：per_row_group / per_column_group 必须给出每个器件的点数（voltage_points 或数字）".into());
             }
         }
@@ -1250,6 +1341,72 @@ mod tests {
         let err = parse(constant).unwrap_err();
         assert!(err.starts_with("performance.device_name"), "{err}");
         assert!(parse(&constant.replace(", \"strip_chars\": 1", "")).is_ok());
+    }
+
+    /// 逐点光谱文件（`external_per_point`）：按文件名找、通配里有且只有一个 `<u>`、一个文件一个器件；
+    /// 在它这里没有意义的字段写了报错；对齐方式与容差的规则
+    #[test]
+    fn per_point_spectra_requirements() {
+        let whole = "\"performance\": { \"layout\": { \"type\": \"whole_grid\" }, \"fields\": { \"u\": 0, \"j\": 1, \"luminance\": 2, \"eqe\": 3 }, \"device_name\": { \"source\": \"constant\", \"template\": \"{tag}\" } }";
+        let container = "\"container\": { \"kind\": \"external_per_point\", \"reader\": { \"kind\": \"text\", \"delimiter\": \",\" } }";
+        let spectra = |tail: &str| format!("{whole}, \"spectra\": {{ {container}{tail} }}");
+        let located = ", \"locate\": { \"strategy\": \"name_pattern\", \"stem_glob\": \"P*<u>V\" }";
+        let valid = format!("{located}, \"axis\": \"rows_wavelength\", \"coordinate\": {{ \"axis_column\": 0 }}");
+        let config = parse(&spectra(&valid)).unwrap();
+        assert!(config.spectra.align.is_none() && config.spectra.device_split.is_none());
+
+        // 必须给 locate；定位方式只能是按文件名
+        let err = parse(&spectra("")).unwrap_err();
+        assert!(err.starts_with("spectra.locate"), "{err}");
+        let same_stem = ", \"locate\": { \"strategy\": \"same_stem\", \"extensions\": [\"txt\"] }";
+        let err = parse(&spectra(same_stem)).unwrap_err();
+        assert!(err.starts_with("spectra.locate.strategy"), "{err}");
+        // 通配里要有 <u>、只能有一个，别的 <…> 不认识
+        for (glob, why) in [("\"{stem}_spc\"", "用 <u> 标出电压"), ("\"P<u>V<u>\"", "只能出现一次"), ("\"P*<device><u>V\"", "不认识的占位符 <device>")] {
+            let err = parse(&spectra(&valid.replace("\"P*<u>V\"", glob))).unwrap_err();
+            assert!(err.starts_with("spectra.locate.stem_glob") && err.contains(why), "{glob} -> {err}");
+        }
+        // 只能是文本读取器
+        let err = parse(&spectra(&valid).replace("\"kind\": \"text\", \"delimiter\": \",\"", "\"kind\": \"spreadsheet\"")).unwrap_err();
+        assert!(err.starts_with("spectra.container.reader"), "{err}");
+        // 只支持一个文件一个器件的性能布局
+        let err = parse(&spectra(&valid).replace("\"layout\": { \"type\": \"whole_grid\" }", ROW_BANDS_OK)).unwrap_err();
+        assert!(err.starts_with("spectra.container"), "{err}");
+        // 轴向与坐标的要求与 external_file 相同
+        let err = parse(&spectra(located)).unwrap_err();
+        assert!(err.starts_with("spectra.coordinate.axis_row"), "{err}");
+        // 在它这里没有意义的字段：切分、行数核对、按顺序对齐
+        for (extra, path) in [
+            (", \"device_split\": { \"type\": \"single\" }", "spectra.device_split"),
+            (", \"check\": { \"rows_equal\": \"devices_times_points\" }", "spectra.check.rows_equal"),
+            (", \"align\": { \"voltage\": \"order\" }", "spectra.align.voltage"),
+        ] {
+            let err = parse(&spectra(&format!("{valid}{extra}"))).unwrap_err();
+            assert!(err.starts_with(path), "{extra} -> {err}");
+        }
+        // 按电压值对齐可以显式写出来；容差不写时取相邻电压点最小间距的一半
+        let config = parse(&spectra(&format!("{valid}, \"align\": {{ \"voltage\": \"by_u_value\" }}"))).unwrap();
+        assert_eq!(config.spectra.point_tolerance(&[0.0, 1.0, 3.0]), 0.5);
+        // 不足 2 个点、或相邻电压点没有间距：等于要求相等
+        assert_eq!(config.spectra.point_tolerance(&[1.0]), 1e-6);
+        assert_eq!(config.spectra.point_tolerance(&[1.0, 1.0]), 1e-6);
+        let config = parse(&spectra(&format!("{valid}, \"align\": {{ \"tolerance\": 0.05 }}"))).unwrap();
+        assert_eq!(config.spectra.point_tolerance(&[]), 0.05);
+        for tolerance in ["0", "-1"] {
+            let err = parse(&spectra(&format!("{valid}, \"align\": {{ \"tolerance\": {tolerance} }}"))).unwrap_err();
+            assert!(err.starts_with("spectra.align.tolerance"), "{tolerance} -> {err}");
+        }
+        // 器件只按顺序与光谱配对
+        let err = parse(&spectra(&format!("{valid}, \"align\": {{ \"device\": \"by_u_value\" }}"))).unwrap_err();
+        assert!(err.starts_with("spectra.align.device"), "{err}");
+
+        // 别的容器：不能按电压值对齐，也用不到容差
+        let external = "\"spectra\": { \"container\": { \"kind\": \"external_file\", \"reader\": { \"kind\": \"text\", \"delimiter\": \",\" } }, \"locate\": { \"strategy\": \"name_pattern\", \"stem_glob\": \"{stem}_spc\" }, \"device_split\": { \"type\": \"single\" }, \"coordinate\": { \"axis_row\": 0 }, \"align\": { ALIGN } }";
+        let err = parse(&format!("{whole}, {}", external.replace("ALIGN", "\"voltage\": \"by_u_value\""))).unwrap_err();
+        assert!(err.starts_with("spectra.align.voltage"), "{err}");
+        let err = parse(&format!("{whole}, {}", external.replace("ALIGN", "\"tolerance\": 0.1"))).unwrap_err();
+        assert!(err.starts_with("spectra.align.tolerance"), "{err}");
+        assert!(parse(&format!("{whole}, {}", external.replace("ALIGN", "\"device\": \"order\", \"voltage\": \"order\""))).is_ok());
     }
 
     #[test]
