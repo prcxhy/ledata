@@ -106,7 +106,7 @@ c1 表格的格式不受支持
 
 ### ⑥ 安装
 
-1. 把配置文件复制到 `<LEDATA_CONFIG_DIR>\<配置名>.json`。
+1. 把配置文件复制到 `<LEDATA_CONFIG_DIR>\<配置名>.json`。目录还不存在就先建出来（第一次使用时通常还没有这个目录）；拿不准路径就 `ledata-cli.exe --config-dir`。
 2. `ledata-cli.exe --list-formats`：清单里有它，且没有"有错的配置"。
 3. 不带 `--config` 复测：`ledata-cli.exe "<样例文件>" --debug`。看 `由 … 读出` 那一行：
    - 是你的配置：完成；
