@@ -477,7 +477,9 @@ fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &Performan
     }
     for (index, &row) in block.rows.iter().enumerate() {
         let value = |col: usize| grid.cell(row, col).as_f64().unwrap_or(0.0);
-        let (volts, mut current, mut lum, mut eff) = (value(u), value(j), value(luminance), value(eqe));
+        // 先做单位换算，再做 transforms 与汇总：后面的步骤都在换算后的数值上进行
+        let scale = &perf.unit_scale;
+        let (volts, mut current, mut lum, mut eff) = (value(u) * scale.u, value(j) * scale.j, value(luminance) * scale.luminance, value(eqe) * scale.eqe);
         for transform in &perf.transforms {
             match transform {
                 Transform::ClampNonneg => {

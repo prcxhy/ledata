@@ -348,7 +348,33 @@ pub struct DataRules {
     pub skip_repeated_header: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// 单位换算（上位方案 P7 预留的 `unit_scale`）：读出的数值乘以对应的系数，四个字段都可写，默认 1。
+/// 在 `transforms` 之前做。LEData 的口径是 J = mA/cm²、亮度 = cd/m²、电压 = V、EQE = %
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnitScale {
+    #[serde(default = "unit")]
+    pub u: f64,
+    #[serde(default = "unit")]
+    pub j: f64,
+    #[serde(default = "unit")]
+    pub luminance: f64,
+    #[serde(default = "unit")]
+    pub eqe: f64,
+}
+
+impl Default for UnitScale {
+    /// 整个字段都不写：四个系数都是 1
+    fn default() -> Self {
+        Self { u: 1.0, j: 1.0, luminance: 1.0, eqe: 1.0 }
+    }
+}
+
+fn unit() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PerformanceSpec {
     #[serde(default)]
     pub grid: GridSelect,
@@ -360,6 +386,9 @@ pub struct PerformanceSpec {
     #[serde(default)]
     pub data: DataRules,
     pub fields: Fields,
+    /// 单位换算：读出的数值先乘它，再做 transforms
+    #[serde(default)]
+    pub unit_scale: UnitScale,
     #[serde(default)]
     pub transforms: Vec<Transform>,
     pub device_name: DeviceName,
@@ -775,7 +804,7 @@ fn check_template(path: &str, template: &str) -> Result<(), ConfigError> {
 // ---------- 配置本体 ----------
 
 /// 一份格式配置，对应一种表格格式
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormatConfig {
     pub name: String,
@@ -919,6 +948,12 @@ impl FormatConfig {
         }
         if perf.fields.locator == Locator::HeaderText && perf.header.size == 0 {
             return Err("performance.header：by_header_text 需要至少一行表头（header.size 不能为 0）".into());
+        }
+        // 单位换算的系数：有限的正数
+        for (field, factor) in [("u", perf.unit_scale.u), ("j", perf.unit_scale.j), ("luminance", perf.unit_scale.luminance), ("eqe", perf.unit_scale.eqe)] {
+            if !(factor.is_finite() && factor > 0.0) {
+                return Err(format!("performance.unit_scale.{field}：换算系数必须是有限的正数（写的是 {factor}）"));
+            }
         }
         if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
             return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char、rest_number）".into());
@@ -1210,6 +1245,22 @@ mod tests {
             performance(&[ROW_BANDS_OK, FIELDS, NAME])
         );
         assert_eq!(FormatConfig::parse(&full).unwrap().name, "x");
+    }
+
+    /// 单位换算的系数必须是有限的正数；不写的字段是 1
+    #[test]
+    fn unit_scale_must_be_finite_and_positive() {
+        let with = |scale: &str| performance(&[ROW_BANDS_OK, FIELDS, NAME, &format!("\"unit_scale\": {scale}")]);
+        let config = parse(&with(r#"{ "j": 1000 }"#)).unwrap();
+        assert_eq!((config.performance.unit_scale.j, config.performance.unit_scale.eqe), (1000.0, 1.0));
+        // 什么都不写：都是 1
+        assert_eq!(parse(&performance(&[ROW_BANDS_OK, FIELDS, NAME])).unwrap().performance.unit_scale, UnitScale { u: 1.0, j: 1.0, luminance: 1.0, eqe: 1.0 });
+        for bad in ["{ \"j\": 0 }", "{ \"eqe\": -100 }"] {
+            let err = parse(&with(bad)).unwrap_err();
+            assert!(err.starts_with("performance.unit_scale."), "{bad} -> {err}");
+        }
+        let err = parse(&with(r#"{ "power": 2 }"#)).unwrap_err();
+        assert!(err.contains("unknown field `power`"), "{err}");
     }
 
     #[test]

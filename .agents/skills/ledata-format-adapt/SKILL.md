@@ -63,9 +63,9 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 - 器件怎么排、怎么命名、怎么编号（编号从 0 还是从 1 起）；片子的名字从哪来；
 - 有没有光谱、在哪个文件、哪个 sheet。
 
-单位要特别当心：引擎按原值读、**不做单位换算**。内置格式的口径是电压 V、电流密度 mA/cm²、亮度 cd/m²、EQE %。样例的单位与这些不一致时，照配也能读，但数值会差一个倍数——必须明确告诉用户，由用户决定是改设备软件的导出单位，还是接受这个倍数。
+单位要特别当心。LEData 的口径是电压 V、电流密度 mA/cm²、亮度 cd/m²、EQE %；样例的单位与此不同时用 `unit_scale` 换算（见"配置规范"的 `performance`）。**EQE 要问清是百分数还是小数**（`5.9` 还是 `0.059`），电流密度要问清是 mA/cm² 还是 A/cm²——这两种最常见。系数写错不报错、数值整体差一个倍数，所以要问，不要看数值的大小去猜。
 
-这些问题问清楚之前不要开始写配置（③）；用户明确说"你看着办"的才可以自己定。单位的事至少要在安装（⑥）之前让用户决定。
+这些问题问清楚之前不要开始写配置（③）；用户明确说"你看着办"的才可以自己定。
 
 ### ③ 写配置
 
@@ -75,7 +75,7 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 2. **文件范围**：`files.include` 只匹配这种格式的文件——写固定的文件名（如 `PEQE.txt`），或带这种格式独有片段的通配（如 `*Data,*.xlsx`、`*-PEQE.txt`）。**不要写 `*.txt`、`*.csv` 这类宽通配**：内置的文本参考格式也认 `*.txt`，别的软件也常导出 txt / csv。宽通配的配置会去试每一个文本文件：读不出来的刷一屏报错；"读得出来"的更糟——别的格式的数据被按错误的列读出来，一个错都不报。用户的文件要改名才分得开时，和用户约定一个固定的片段（如 `器件2-PEQE.txt`），include 写 `*-PEQE.txt`。
 3. **芯片名**：`chip_name`。
 4. **记录方向与块布局**：`record_axis` → `layout` → `header` → `data` 规则。
-5. **四个字段**：`fields`。
+5. **四个字段**：`fields`；单位与 LEData 口径不同的，写 `unit_scale`（EQE 是小数、电流密度是 A/cm² 这类情况）。
 6. **器件名与编号**：`device_name`、`site_number`。
 7. **槽位**：`device_slots`。
 8. **光谱**：`spectra`。
@@ -213,6 +213,7 @@ c1 表格的格式不受支持
   "header": { "offset": 0, "size": 1 },               // 可选，默认 0 / 1
   "data": { "skip_repeated_header": true },           // 可选
   "fields": { "locator": "by_index", "u": 1, "j": 3, "luminance": 5, "eqe": 6 }, // 必填
+  "unit_scale": { "j": 1000 },                         // 可选。单位换算：读出的数值乘以对应的系数
   "transforms": ["clamp_nonneg", "eqe_gated_by_luminance"], // 可选
   "device_name": { "source": "block_first_cell", "template": "{text}@{chip}" }, // 必填
   "site_number": { "from": "rest_number" }            // 可选，默认 none
@@ -247,6 +248,18 @@ c1 表格的格式不受支持
 - `"locator": "by_index"`（默认）：四个字段写列号。行块 / 整表 / 每网格布局里是网格内的列号；列块布局里是块内的列号；`along_columns` 时是转置后的列号（原表的行号）。
 - `"locator": "by_header_text"`：四个字段写表头文字，取表头行里**含这段文字**的第一列（不分大小写、忽略首尾空白）。先看紧挨着器件块上方的行，再看最后一个表头行——所以每块各带表头、甚至各块列序不同也能读。一行里同时出现四个字段的关键字时，这一行按表头看待、不计入数据。
 - 取不到数值的单元格按 0 读。
+
+**`unit_scale`**——单位换算（可选）：读出的数值先乘以对应的系数，再做 `transforms`。四个字段 `u`、`j`、`luminance`、`eqe` 都可写，不写的是 1；系数必须是正数。LEData 的口径固定是电压 V、电流密度 mA/cm²、亮度 cd/m²、EQE %，配置负责把文件里的单位换到这个口径。常见的情况：
+
+| 文件里的单位 | 写法 |
+| --- | --- |
+| EQE 是小数（`0.059`），不是百分数 | `"unit_scale": { "eqe": 100 }` |
+| 电流密度是 A/cm² | `"unit_scale": { "j": 1000 }` |
+| 电流密度是 µA/cm² | `"unit_scale": { "j": 0.001 }` |
+| 电压是 mV | `"unit_scale": { "u": 0.001 }` |
+| 亮度是 cd/dm² | `"unit_scale": { "luminance": 100 }` |
+
+先看表头或设备软件里写的单位，再定系数；装好之前拿一个点手工核对一遍。除了单位换算，LEData 不做别的运算（例如由 J 和亮度算 EQE）。
 
 **`transforms`**（可选，按列出顺序执行）：`clamp_nonneg`（J、亮度、EQE 的负值截成 0）、`eqe_gated_by_luminance`（亮度不大于 0 的点 EQE 记 0）。内置格式两个都用。
 
@@ -390,6 +403,7 @@ c1 表格的格式不受支持
 | `performance.device_name.fallback` | `source = paired_grid_name` 时必须给出；其他来源不能给 |
 | `performance.fields` | `by_index` 时四个字段都要写列号；`by_header_text` 时都要写表头文字 |
 | `performance.header` | `by_header_text` 需要至少一行表头（`size` 不能为 0） |
+| `performance.unit_scale.u` / `.j` / `.luminance` / `.eqe` | 换算系数必须是有限的正数 |
 | `device_slots.mapping` | `site_minus_1` 需要 `site_number` 给出编号（`rest_char`、`rest_number`） |
 | `spectra.container` | `layout = per_grid` 时光谱不能再取自 `same_file_grids`，改用 `same_grid_region` 或 `external_file` |
 | `spectra.container.reader` | `external_file` 里只能放文本读取器（`kind = text`） |
@@ -621,7 +635,7 @@ D2,3.0,0.25,2.5,3.5
 
 现阶段配置表达不了、遇到了要**如实告诉用户、不硬凑配置**的：
 
-- **单位换算**：引擎按原值读，不换算、不做运算（例如由 J 和亮度算 EQE）。
+- **由别的量计算**：只做单位换算（`unit_scale`），不做运算（例如由 J 和亮度算 EQE）。
 - **按正则分节 / 分隔**：器件块之间只认"首格为空"的行（以及重复的表头行）。
 - **每个器件一个 sheet、光谱又在同文件的其他 sheet**：`per_grid` 布局不能配 `same_file_grids`。
 - **光谱文件是电子表格**：独立的光谱文件只支持文本。
