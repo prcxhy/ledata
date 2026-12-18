@@ -239,7 +239,10 @@ const aboutCredits = [
   { group: "功能库", items: [
     { name: "ECharts", url: "https://github.com/apache/echarts" },
     { name: "calamine", url: "https://github.com/tafia/calamine" },
+    { name: "csv", url: "https://github.com/BurntSushi/rust-csv" },
+    { name: "encoding_rs", url: "https://github.com/hsivonen/encoding_rs" },
     { name: "rayon", url: "https://github.com/rayon-rs/rayon" },
+    { name: "regex", url: "https://github.com/rust-lang/regex" },
     { name: "PyO3", url: "https://github.com/PyO3/pyo3" },
     { name: "maturin", url: "https://github.com/PyO3/maturin" },
     { name: "clap", url: "https://github.com/clap-rs/clap" },
