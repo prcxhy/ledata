@@ -293,6 +293,29 @@ fn csv_files_with_a_wavelength_header() {
     fs::remove_dir_all(&work).ok();
 }
 
+/// 光谱文件名用正则写（`stem_regex`，电压在 `u` 组里）：与通配的写法读出的光谱相同；
+/// 正则能写出通配写不出的规则——这里通配 `P*<u>V` 连带负号的电压也认，正则不认
+#[test]
+fn a_regex_rule_reads_the_same_as_the_glob() {
+    let work = unique_temp_dir("per_point_regex");
+    let points = [0.0, 1.0, 2.0, 9.0, 10.0, 11.0];
+    let file = write_performance(&work, &points);
+    let wavelengths: Vec<f64> = (380..385).map(f64::from).collect();
+    for &voltage in &points {
+        write_spectrum(&work, &spectrum_name(voltage), voltage, wavelengths.iter().copied());
+    }
+    // 带负号的文件结构不对（一行里有两个强度值，像是两个电压点）：通配认下它，多一条"不匹配"的提示；正则根本不看它
+    fs::write(work.join("P-3.00V.txt"), "CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
+380	9	9
+381	9	9
+").unwrap();
+    let by_glob = read(&file, &config(PER_POINT));
+    let by_regex = read(&file, &config(&PER_POINT.replace("\"stem_glob\": \"P*<u>V\"", "\"stem_regex\": \"P ?(?<u>[0-9.]+)V\"")));
+    assert_eq!(by_regex, (rows_of(points, 5), wavelengths.clone(), None));
+    assert_eq!(by_glob, (rows_of(points, 5), wavelengths, Some("PEQE 光谱文件不匹配".to_string())));
+    fs::remove_dir_all(&work).ok();
+}
+
 /// 电子表格的主数据文件也能配逐点的文本光谱
 #[test]
 fn spreadsheet_performance_with_text_spectra() {

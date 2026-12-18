@@ -475,7 +475,7 @@ pub enum Container {
         start_column: usize,
     },
     ExternalFile { reader: FileReader },
-    /// 每个电压点一个独立的文本文件，文件名里带着电压（通配里的 `<u>`）；各文件按电压值对齐到器件的电压点上。
+    /// 每个电压点一个独立的文本文件，文件名里带着电压（通配里的 `<u>`，或正则里的 `u` 组）；各文件按电压值对齐到器件的电压点上。
     /// 每个文件是一张"只有一个电压点"的光谱表，轴向与坐标的规则与 `external_file` 相同
     ExternalPerPoint { reader: FileReader },
 }
@@ -500,13 +500,29 @@ pub enum Scope {
 #[serde(deny_unknown_fields)]
 pub struct Locate {
     pub strategy: Strategy,
-    /// 文件名主干的通配模式；`{chip}`、`{stem}` 会被替换
+    /// 文件名主干的通配模式；`{chip}`、`{stem}` 会被替换。与 `stem_regex` 二选一
     pub stem_glob: Option<String>,
+    /// 文件名主干的名字规则（正则，整段匹配；`{chip}`、`{stem}` 按字面替换）。
+    /// 逐点光谱用 `u` 组标出电压，例如 "P.*(?<u>[0-9.]+)V"
+    pub stem_regex: Option<String>,
     /// 为空表示不限扩展名
     #[serde(default)]
     pub extensions: Vec<String>,
     #[serde(default)]
     pub scope: Scope,
+}
+
+impl Locate {
+    /// `name_pattern` 定位的两条规则只能写一条、至少写一条；正则要编译得出来
+    fn check(&self, path: &str) -> Result<(), ConfigError> {
+        if self.stem_glob.is_some() == self.stem_regex.is_some() {
+            return Err(format!("{path}：name_pattern 定位要给出文件名主干的通配模式 stem_glob 或正则 stem_regex，只能写一个"));
+        }
+        if let Some(rule) = &self.stem_regex {
+            names::group_names(rule).map_err(|error| format!("{path}.stem_regex：正则表达式无法解析：{}", names::error_text(&error)))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1184,11 +1200,7 @@ impl FormatConfig {
                     return Err("spectra.locate：external_file 容器必须指定光谱文件的定位方式".into());
                 };
                 match locate.strategy {
-                    Strategy::NamePattern => {
-                        if locate.stem_glob.is_none() {
-                            return Err("spectra.locate.stem_glob：name_pattern 定位必须给出文件名主干的通配模式".into());
-                        }
-                    }
+                    Strategy::NamePattern => locate.check("spectra.locate")?,
                     Strategy::SameStem => {
                         if locate.extensions.is_empty() {
                             return Err("spectra.locate.extensions：same_stem 定位必须给出光谱文件的扩展名（否则和数据文件分不开）".into());
@@ -1209,17 +1221,26 @@ impl FormatConfig {
                     return Err("spectra.locate：external_per_point 容器必须指定光谱文件的定位方式".into());
                 };
                 if locate.strategy != Strategy::NamePattern {
-                    return Err("spectra.locate.strategy：逐点光谱用 name_pattern 按文件名找，通配里用 <u> 标出电压".into());
+                    return Err("spectra.locate.strategy：逐点光谱用 name_pattern 按文件名找，通配里用 <u>（或正则里用 (?<u>…)）标出电压".into());
                 }
-                let glob = locate.stem_glob.as_deref().unwrap_or_default();
-                if !glob.contains("<u>") {
-                    return Err("spectra.locate.stem_glob：逐点光谱要在通配里用 <u> 标出电压所在的数字，例如 \"P*<u>V\"".into());
+                locate.check("spectra.locate")?;
+                // 通配写法：电压在 `<u>` 处
+                if let Some(glob) = locate.stem_glob.as_deref() {
+                    if !glob.contains("<u>") {
+                        return Err("spectra.locate.stem_glob：逐点光谱要在通配里用 <u> 标出电压所在的数字，例如 \"P*<u>V\"".into());
+                    }
+                    if glob.matches("<u>").count() > 1 {
+                        return Err("spectra.locate.stem_glob：<u> 只能出现一次".into());
+                    }
+                    if let Some(other) = other_placeholder(glob) {
+                        return Err(format!("spectra.locate.stem_glob：不认识的占位符 {other}（目前只有 <u>，标出电压所在的数字）"));
+                    }
                 }
-                if glob.matches("<u>").count() > 1 {
-                    return Err("spectra.locate.stem_glob：<u> 只能出现一次".into());
-                }
-                if let Some(other) = other_placeholder(glob) {
-                    return Err(format!("spectra.locate.stem_glob：不认识的占位符 {other}（目前只有 <u>，标出电压所在的数字）"));
+                // 正则写法：电压在 `u` 组里（命名组在正则里只能出现一次，不必再查）
+                if let Some(rule) = locate.stem_regex.as_deref() {
+                    if !names::group_names(rule).is_ok_and(|groups| groups.iter().any(|name| name == "u")) {
+                        return Err("spectra.locate.stem_regex：逐点光谱要在正则里用 (?<u>…) 标出电压所在的数字，例如 \"P.*(?<u>[0-9.]+)V\"".into());
+                    }
                 }
                 if self.performance.layout.kind != LayoutKind::WholeGrid {
                     return Err("spectra.container：external_per_point 目前只支持整张表一个器件（layout = whole_grid）的格式".into());
@@ -1519,6 +1540,21 @@ mod tests {
         for (glob, why) in [("\"{stem}_spc\"", "用 <u> 标出电压"), ("\"P<u>V<u>\"", "只能出现一次"), ("\"P*<device><u>V\"", "不认识的占位符 <device>")] {
             let err = parse(&spectra(&valid.replace("\"P*<u>V\"", glob))).unwrap_err();
             assert!(err.starts_with("spectra.locate.stem_glob") && err.contains(why), "{glob} -> {err}");
+        }
+        // 正则写法：电压在 u 组里，规则要编译得出来
+        let by_regex = valid.replace(located, ", \"locate\": { \"strategy\": \"name_pattern\", \"stem_regex\": \"P ?(?<u>[0-9.]+)V\" }");
+        assert_eq!(parse(&spectra(&by_regex)).unwrap().spectra.locate.unwrap().stem_regex.as_deref(), Some("P ?(?<u>[0-9.]+)V"));
+        for (rule, why) in [("\"P.*[0-9.]+V\"", "逐点光谱要在正则里用 (?<u>…)"), ("\"P(?<u>\"", "正则表达式无法解析")] {
+            let err = parse(&spectra(&by_regex.replace("\"P ?(?<u>[0-9.]+)V\"", rule))).unwrap_err();
+            assert!(err.starts_with("spectra.locate.stem_regex") && err.contains(why), "{rule} -> {err}");
+        }
+        // 通配与正则只能写一个、至少写一个
+        for locate in [
+            ", \"locate\": { \"strategy\": \"name_pattern\", \"stem_glob\": \"P*<u>V\", \"stem_regex\": \"P ?(?<u>[0-9.]+)V\" }",
+            ", \"locate\": { \"strategy\": \"name_pattern\" }",
+        ] {
+            let err = parse(&spectra(&valid.replace(located, locate))).unwrap_err();
+            assert!(err.starts_with("spectra.locate：") && err.contains("只能写一个"), "{locate} -> {err}");
         }
         // 只能是文本读取器
         let err = parse(&spectra(&valid).replace("\"kind\": \"text\", \"delimiter\": \",\"", "\"kind\": \"spreadsheet\"")).unwrap_err();

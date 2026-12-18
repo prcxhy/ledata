@@ -968,26 +968,65 @@ struct Located {
     file: Option<PathBuf>,
 }
 
-/// 按定位方式在数据文件所在目录里找光谱文件，按文件名排序。
-/// 通配里有捕获 `<u>`（逐点光谱）时，匹配得上且 `<u>` 处是数字才算
-fn locate_hits<'a>(locate: &Locate, ctx: &FileContext<'a>, chip_name: &str) -> Result<Vec<&'a DirEntry>, NotApplicable> {
-    let mut hits: Vec<&DirEntry> = ctx
+/// 光谱文件名字的定位规则：通配（`stem_glob`）或正则（`stem_regex`），规则里的 `{stem}`、`{chip}` 已替换。
+/// 配置校验保证两种写法只出现一种；逐点光谱的电压在通配的 `<u>` 处或正则的 `u` 组里
+enum NameRule {
+    Glob(String),
+    Regex { regex: regex::Regex, per_point: bool },
+}
+
+impl NameRule {
+    /// 配置校验已拦下不合法的写法；这里读到不合法的按"光谱容器不完整"处理
+    fn new(locate: &Locate, stem: &str, chip: &str) -> Result<Self, NotApplicable> {
+        match (&locate.stem_glob, &locate.stem_regex) {
+            (Some(glob), _) => Ok(NameRule::Glob(glob.replace("{stem}", stem).replace("{chip}", chip))),
+            (None, Some(rule)) => {
+                let regex = names::compile(rule, stem, chip).map_err(|_| Stop::SpectraSetupInvalid)?;
+                let per_point = regex.capture_names().flatten().any(|name| name == "u");
+                Ok(NameRule::Regex { regex, per_point })
+            }
+            (None, None) => Err(Stop::SpectraSetupInvalid),
+        }
+    }
+
+    /// 这个文件名主干对得上规则吗；对得上时给出文件名里的电压（逐点光谱），不是逐点的规则为 None。
+    /// 逐点光谱的规则只认电压是数字的文件
+    fn hit(&self, stem: &str) -> Option<Option<f64>> {
+        match self {
+            NameRule::Glob(pattern) if pattern.contains("<u>") => ops::captured_number(pattern, stem, "u").map(Some),
+            NameRule::Glob(pattern) => ops::wildcard_match(pattern, stem).then_some(None),
+            NameRule::Regex { regex, per_point: false } => regex.is_match(stem).then_some(None),
+            NameRule::Regex { regex, per_point: true } => voltage_in(regex, stem).map(Some),
+        }
+    }
+}
+
+/// 正则 `u` 组里的电压：对不上规则、这一组没有参与匹配、或取出来的不是有限数字时为 None
+fn voltage_in(regex: &regex::Regex, stem: &str) -> Option<f64> {
+    regex.captures(stem)?.name("u")?.as_str().parse().ok().filter(|voltage: &f64| voltage.is_finite())
+}
+
+/// 按定位方式在数据文件所在目录里找光谱文件，按文件名排序。每个命中带着文件名里的电压（逐点光谱；其余为 None）：
+/// 通配在 `<u>` 处、正则在 `u` 组里取，取出来不是数字的不算命中
+fn locate_hits<'a>(locate: &Locate, ctx: &FileContext<'a>, chip_name: &str) -> Result<Vec<(&'a DirEntry, Option<f64>)>, NotApplicable> {
+    let rule = match locate.strategy {
+        Strategy::NamePattern => Some(NameRule::new(locate, &ctx.stem, chip_name)?),
+        Strategy::SameStem => None,
+    };
+    let mut hits: Vec<(&DirEntry, Option<f64>)> = ctx
         .dir
         .iter()
-        .filter(|entry| {
+        .filter_map(|entry| {
             let stem = stem_of(&entry.file_name);
-            let located = match locate.strategy {
-                Strategy::NamePattern => {
-                    let pattern = locate.stem_glob.as_deref().unwrap_or_default().replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
-                    if pattern.contains("<u>") { ops::captured_number(&pattern, &stem, "u").is_some() } else { ops::wildcard_match(&pattern, &stem) }
-                }
+            let voltage = match &rule {
+                Some(rule) => rule.hit(&stem)?,
                 // 与数据文件同主干、扩展名不同的文件；数据文件自己不算
-                Strategy::SameStem => stem == ctx.stem && entry.path != ctx.path,
+                None => (stem == ctx.stem && entry.path != ctx.path).then_some(None)?,
             };
-            located && has_extension(&locate.extensions, &entry.file_name)
+            has_extension(&locate.extensions, &entry.file_name).then_some((entry, voltage))
         })
         .collect();
-    hits.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    hits.sort_by(|(a, _), (b, _)| a.file_name.cmp(&b.file_name));
     Ok(hits)
 }
 
@@ -1000,7 +1039,7 @@ fn open_external(spec: &SpectraSpec, reader: &FileReader, ctx: &FileContext, chi
     let hits = locate_hits(locate, ctx, chip_name)?;
 
     let failed = |notice: Notice, file: Option<PathBuf>| Located { tables: Vec::new(), notice: Some(notice), file };
-    let Some(entry) = hits.first() else {
+    let Some((entry, _)) = hits.first() else {
         return Ok(failed(Notice::SpectraMissing(spec.missing_text().to_string()), None));
     };
     let file = Some(entry.path.clone());
@@ -1022,14 +1061,13 @@ fn has_extension(allowed: &[String], file_name: &str) -> bool {
         || Path::new(file_name).extension().and_then(|e| e.to_str()).is_some_and(|ext| allowed.iter().any(|a| a.eq_ignore_ascii_case(ext)))
 }
 
-/// 每个电压点一个文件：按通配（其中的 `<u>` 是电压）找出全部文件，逐个读成"只有一个电压点"的光谱表。
+/// 每个电压点一个文件：按名字规则（通配的 `<u>` 或正则的 `u` 组是电压）找出全部文件，逐个读成"只有一个电压点"的光谱表。
 /// 返回光谱来源，以及读过的全部文件——它们都是附属文件，目录模式下不再当主数据文件
 fn open_per_point<'a>(spec: &'a SpectraSpec, reader: &FileReader, ctx: &FileContext, chip_name: &str) -> Result<(Spectra<'a>, Vec<PathBuf>), NotApplicable> {
     let locate = spec.locate.as_ref().ok_or(Stop::SpectraSetupInvalid)?;
-    if !matches!(reader, FileReader::Text(_)) || locate.stem_glob.is_none() {
+    if !matches!(reader, FileReader::Text(_)) || locate.stem_glob.is_none() && locate.stem_regex.is_none() {
         return Err(Stop::SpectraSetupInvalid);
     }
-    let pattern = locate.stem_glob.as_deref().unwrap_or_default().replace("{stem}", &ctx.stem).replace("{chip}", chip_name);
     let mut files = Vec::new();
     let mut tables = Vec::new();
     let mut notices: Vec<Notice> = Vec::new();
@@ -1039,7 +1077,7 @@ fn open_per_point<'a>(spec: &'a SpectraSpec, reader: &FileReader, ctx: &FileCont
             notices.push(notice);
         }
     };
-    for entry in locate_hits(locate, ctx, chip_name)? {
+    for (entry, voltage) in locate_hits(locate, ctx, chip_name)? {
         files.push(entry.path.clone());
         let grids = match reader::read_grids(reader, &entry.path) {
             Ok(grids) => grids,
@@ -1049,7 +1087,7 @@ fn open_per_point<'a>(spec: &'a SpectraSpec, reader: &FileReader, ctx: &FileCont
                 continue;
             }
         };
-        let Some(voltage) = ops::captured_number(&pattern, &stem_of(&entry.file_name), "u") else { continue };
+        let Some(voltage) = voltage else { continue };
         match read_point(spec, grids.first()) {
             Some((wavelength, values)) => tables.push(PointTable { voltage, wavelength, values }),
             // 结构对不上（含文件里没有任何数据行）
