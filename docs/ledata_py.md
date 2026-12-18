@@ -24,6 +24,8 @@ chip, warning = lp.parse_file(r"D:\data\20260703 101945,Data,02.xlsx")
 #   warning: str | None，文案与 GUI 弹窗一致（"… 光谱文件缺失 / 光谱文件不匹配"）
 result = lp.parse_dir(r"D:\data")
 result.chips; result.warnings; result.errors
+#   按各份格式配置决定找不找子目录（files.depth；内置格式只看打开的这一层）；
+#   片名取自目录名的格式，同一个目录里的数据文件合成一片
 lp.parse_file(path, config=r"D:\demo.json")   # config：只用这一份配置文件（适配新格式时实测用）
 lp.parse_dir(path, config=...)                 #   文件不存在或不合法 → InvalidConfigError
 
@@ -43,7 +45,8 @@ d.slot                       # 槽位号，从 0 起
 d.u; d.j; d.luminance; d.eqe # np.ndarray[float64]，每次访问都拷贝
 d.wavelength                 # 内置新格式按配置的波长窗口为 655 点
 d.spectra                    # 2D (n_u, n_wavelength)，行 = 电压索引
-d.max_j; d.max_lumi; d.max_eqe; d.valid_eqe; d.leak_j
+d.max_j; d.max_lumi; d.max_eqe; d.valid_eqe
+d.leak_j                     # float；没有开压前的点时是 nan（CLI 摘要 JSON 里是 null）
 d.to_json()                  # 全量 JSON，字段与 GUI JSON 契约一致
 d.to_dict(); chip.to_json()
 
@@ -84,6 +87,11 @@ lp.LeDataError
   `ledata-core` 的 `status.rs`：停在哪一步、为什么）。目录里个别文件读不出来
   只进 `errors`，其余文件照常。
 - **配置**：配置目录里有出错的配置不影响解析，问题列在 `list_formats()["problems"]`。
+- **目录解析**：找不找子目录由各份格式配置的 `files.depth` 决定（内置格式只看打开的这一层）；
+  片名取自目录名的格式，同一个目录里的数据文件合成一片。被某份配置当光谱读过的文件
+  （配套的光谱文件，含每个电压一个文件的）是附属文件，不再当成主数据文件去试别的配置。
+- **漏电流**：第一个数据点的亮度就大于 0 的器件没有"开压前"的点，`leak_j` 是 `nan`
+  （CLI 摘要 JSON 里是 `null`，GUI 玻片图上是灰色并标"—"）；排序、比较前先滤掉。
 
 ## 相关工具
 
