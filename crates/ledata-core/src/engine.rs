@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::format::*;
 use crate::grid::Grid;
 use crate::model::{Chip, DeviceData};
+use crate::names;
 use crate::ops;
 use crate::reader;
 use crate::status::{self, Notice, Stop};
@@ -71,18 +72,45 @@ impl ParseError {
 
 /// 文件名主干（不含目录与扩展名）
 pub fn stem_of(file_name: &str) -> String {
-    Path::new(file_name).file_stem().and_then(|s| s.to_str()).map(str::to_string).unwrap_or_else(|| file_name.to_string())
+    ops::file_stem(file_name)
 }
 
-/// 入座前的器件：性能数据已读入，可能带槽位号
+/// 入座前定下来的命名材料。名字在入座之后才渲染：`{tag}`、`{site}` 要用器件最终所在的槽位
+#[derive(Debug, Clone)]
+pub struct Naming {
+    /// 用哪个模板：通常是 device_name.template；paired_grid_name 没有配对的光谱网格时是 fallback
+    template: String,
+    /// 去前缀后的来源文字；没有来源文本时为空
+    text: String,
+    /// 切出器件时的次序标签。单个文件、按顺序入座时 `{tag}` 用它（与旧实现一致）
+    order_tag: String,
+    /// 名字规则取到的命名组与内容：文件名主干的在前，目录名的在后
+    groups: Vec<(String, String)>,
+}
+
+/// 器件名：`{text}`、`{chip}` 入座前就定了；`{tag}`、`{site}` 看入座之后的槽位。
+/// `{tag}` 的口径：按编号入座、或多个文件合成一片时，是器件最终所在槽位的标签；
+/// 单个文件、按顺序入座时，是切出器件时的次序标签
+fn render_name(naming: &Naming, chip: &str, tag: &str, slot: usize) -> String {
+    ops::render_template(&naming.template, |placeholder| match placeholder {
+        "text" => Some(naming.text.clone()),
+        "tag" => Some(tag.to_string()),
+        "chip" => Some(chip.to_string()),
+        "site" => Some((slot + 1).to_string()),
+        other => naming.groups.iter().find(|(group, _)| group == other).map(|(_, text)| text.clone()),
+    })
+}
+
+/// 入座前的器件：性能数据已读入，可能带槽位号；名字等入座之后再定
 #[derive(Debug, Clone)]
 pub struct DraftDevice {
     pub device: DeviceData,
     pub site: Option<usize>,
+    pub naming: Naming,
 }
 
-/// 片子以目录为单位时（片名取自目录名）：那个目录，和这次读到的入座前的器件。
-/// 目录解析时，落在同一个目录下（或目录名里取出同一段）的数据文件合成一片：器件拼到一起再入座
+/// 片子以目录为单位时（片名取自目录名，或取自文件名规则）：那个目录，和这次读到的入座前的器件。
+/// 目录解析时，落在同一个目录下（或目录名里取出同一段、文件名里取出同一个片名）的数据文件合成一片：器件拼到一起再入座
 #[derive(Debug)]
 pub struct ChipGroup {
     pub name: String,
@@ -120,16 +148,19 @@ pub struct Parsed {
 /// 都不成功时返回每份配置各停在哪一步；其中有"数据有问题"的（例如器件编号重复），
 /// 原因比"不适用"更有用，作为失败原因带回
 pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, ParseError> {
-    let mut applicable: Vec<&FormatConfig> = configs
-        .iter()
-        .filter(|config| config.files.matches(&ctx.file_name) && config.files.depth >= ctx.depth)
-        .collect();
+    // 文件名通配对得上的配置都进来（名字规则不符的也记一条原因：单文件打开时用户看得到它为什么不行）
+    let mut applicable: Vec<&FormatConfig> = configs.iter().filter(|config| config.files.matches(&ctx.file_name) && config.files.depth >= ctx.depth).collect();
     applicable.sort_by_key(|config| std::cmp::Reverse(config.priority));
     // 同一种读取器的结果只读一次；读不出的换下一份配置再试（读取器可能不同）
     let mut cache: Vec<(FileReader, Result<Vec<Grid>, String>)> = Vec::new();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut data_problem: Option<Stop> = None;
     for config in applicable {
+        // 名字规则不符的文件在读之前就停下
+        if let Some(stop) = name_rule_stop(config, ctx.path, &ctx.file_name) {
+            attempts.push(Attempt { config: config.name.clone(), stop });
+            continue;
+        }
         let read = match cache.iter().position(|(reader, _)| *reader == config.reader) {
             Some(index) => index,
             None => {
@@ -158,6 +189,26 @@ pub fn parse(ctx: &FileContext, configs: &[FormatConfig]) -> Result<Parsed, Pars
     Err(ParseError::NotApplicable(attempts))
 }
 
+/// 目录解析筛候选文件用：这个文件归不归这份配置。文件名通配、`files.name` 规则、深度都要过；
+/// 写了 `files.dir_name` 规则的，目录名也要对得上——对不上的文件在读之前就筛掉，不报成"格式不受支持"
+pub fn accepts(config: &FormatConfig, path: &Path, file_name: &str, depth: usize) -> bool {
+    config.files.accepts(file_name) && config.files.depth >= depth && name_rule_stop(config, path, file_name).is_none()
+}
+
+/// 名字规则对这个文件不成立时的停点（`files.name` 对文件名主干，`files.dir_name` 对目录名）；都成立时为 None。
+/// 取不到目录名（文件在盘符根目录下）时不在这一步报，留给后面按片名、器件名的需要去报
+fn name_rule_stop(config: &FormatConfig, path: &Path, file_name: &str) -> Option<Stop> {
+    let stem = stem_of(file_name);
+    if let Some(rule) = &config.files.name {
+        if names::matches(rule, &stem).is_none() {
+            return Some(Stop::NameRuleRejected { dir: false, text: stem });
+        }
+    }
+    let rule = config.files.dir_name.as_ref()?;
+    let name = dir_name_of(path, config.dir_rule_up())?;
+    names::matches(rule, &name).is_none().then_some(Stop::NameRuleRejected { dir: true, text: name })
+}
+
 /// 性能网格里的一个器件数据块
 struct Block {
     /// 所在网格在 perf_grids 里的序号
@@ -169,10 +220,11 @@ struct Block {
     width: usize,
 }
 
-/// 解析中的一个器件：已读入性能数据，可能带槽位号
+/// 解析中的一个器件：已读入性能数据，可能带槽位号；名字等入座之后再渲染
 struct Draft {
     device: DeviceData,
     site: Option<usize>,
+    naming: Naming,
     /// 是否拿到了光谱数据；没有也照常返回（光谱是附加数据）
     has_spectra: bool,
 }
@@ -193,7 +245,17 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     let header = header_row.and_then(|row| first.rows.get(row).map(Vec::as_slice));
     cfg.matcher.check(head, header).map_err(Stop::MatchRejected)?;
     let cfg = &cfg.resolve(head, header).map_err(Stop::VariantInvalid)?;
-    let chip_name = chip_name(&cfg.chip_name, ctx)?;
+    // 名字规则取到的内容：文件名主干的（细筛已保证对得上）；目录名的按规则要的那一级取
+    let file_caps = cfg.files.name.as_deref().and_then(|rule| names::matches(rule, &ctx.stem));
+    let dir_caps: Option<names::Captures> = match &cfg.files.dir_name {
+        None => None,
+        Some(rule) => {
+            let up = cfg.dir_rule_up();
+            let name = dir_name_of(ctx.path, up).ok_or(Stop::NameDirMissing { up })?;
+            Some(names::matches(rule, &name).ok_or(Stop::NameRuleRejected { dir: true, text: name })?)
+        }
+    };
+    let chip_name = chip_name(&cfg.chip_name, ctx, file_caps.as_ref(), dir_caps.as_ref())?;
     let is_vis = cfg.device_kind == DeviceKind::Visible;
     let perf = &cfg.performance;
 
@@ -223,17 +285,43 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
         _ => 0,
     };
 
-    // 槽位号：编号减 1（取剩余文字里的一个字符，或整个剩余文字），或按出现顺序
-    let site_of = |text: &str, order: usize| -> Result<Option<usize>, NotApplicable> {
-        let text_number =
-            |number: Result<usize, Stop>| number.and_then(|n| n.checked_sub(1).ok_or(Stop::SiteZero { text: text.to_string() }));
+    // 模板里可以用的命名组：文件名主干的在前，目录名的在后
+    let rule_groups: Vec<(String, String)> = [file_caps.as_ref(), dir_caps.as_ref()].into_iter().flatten().flat_map(|caps| caps.groups().iter().cloned()).collect();
+
+    // 槽位号 = 编号 - 1。编号的来源：器件名的来源文字（去前缀后的第 n 个字符，或整个文字）、名字规则捕获的 site 组、出现顺序。
+    // 编号独立于器件名计算：器件名来源是 constant、或没有配对的光谱网格时，规则与顺序照样给得出编号
+    let site_of = |text: Option<&str>, order: usize| -> Result<Option<usize>, NotApplicable> {
+        // 编号从 1 起：解析不出来、或为 0，都带着原文报错
+        let number = |digits: &str| {
+            ops::parse_site_number(digits)
+                .ok_or_else(|| Stop::SiteNotNumber { text: digits.to_string() })?
+                .checked_sub(1)
+                .ok_or(Stop::SiteZero { text: digits.to_string() })
+        };
         Ok(match perf.site_number {
-            SiteNumber::RestChar { index } => Some(text_number(
-                ops::digit_at(text, index).ok_or(Stop::SiteCharNotDigit { text: text.to_string(), index }),
-            )?),
-            SiteNumber::RestNumber => Some(text_number(
-                ops::parse_site_number(text).ok_or_else(|| Stop::SiteNotNumber { text: text.to_string() }),
-            )?),
+            // 器件名没有来源文字时取不到；按编号落位的话，入座时会报错，不让器件悄悄消失
+            SiteNumber::RestChar { index } => match text {
+                Some(text) => Some(
+                    ops::digit_at(text, index)
+                        .ok_or(Stop::SiteCharNotDigit { text: text.to_string(), index })?
+                        .checked_sub(1)
+                        .ok_or(Stop::SiteZero { text: text.to_string() })?,
+                ),
+                None => None,
+            },
+            SiteNumber::RestNumber => match text {
+                Some(text) => Some(number(text)?),
+                None => None,
+            },
+            // 规则对上了、site 组却没有参与匹配：规则里把这一组写成了可选的
+            SiteNumber::FileRule => match file_caps.as_ref().and_then(|caps| caps.get("site")) {
+                Some(digits) => Some(number(digits)?),
+                None => return Err(Stop::RuleGroupMissing { dir: false, group: "site".into(), text: ctx.stem.clone() }),
+            },
+            SiteNumber::DirRule => match dir_caps.as_ref().and_then(|caps| caps.get("site")) {
+                Some(digits) => Some(number(digits)?),
+                None => return Err(Stop::RuleGroupMissing { dir: true, group: "site".into(), text: dir_name_of(ctx.path, cfg.dir_rule_up()).unwrap_or_default() }),
+            },
             SiteNumber::Order => Some(order),
             SiteNumber::Unspecified => None,
         })
@@ -242,8 +330,8 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     // 名字来源：块首格、器件所在网格的名字、与器件配对的光谱网格名，或不取数据直接套模板。
     // 来源格为空、或不够要去掉的字符数，都算不适用（对照表 D5、D6）；
     // 没有配对的光谱网格则是"这个器件没有光谱"，属正常情况，改用 fallback 模板（按槽位标签命名）
-    let named = |index: usize, block: &Block| -> Result<(String, Option<usize>), NotApplicable> {
-        let tag = cfg.device_slots.tags.render(index);
+    let named = |index: usize, block: &Block| -> Result<(Naming, Option<usize>), NotApplicable> {
+        let order_tag = cfg.device_slots.tags.render(index);
         let raw = match name_spec.source {
             NameSource::BlockFirstCell => Some(
                 perf_grids[block.grid]
@@ -267,25 +355,26 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
             NameSource::Constant => None,
         };
         let Some(raw) = raw else {
-            // 没有来源文本，编号只能按顺序给；模板用 constant 的 template 或 fallback
-            let site = matches!(perf.site_number, SiteNumber::Order).then_some(index);
+            // 没有来源文本：模板用 constant 的 template 或 fallback；编号照 site_number 的来源取（规则、顺序）
             let own = (name_spec.source == NameSource::Constant).then_some(name_spec.template.as_str());
             let template = own.or(name_spec.fallback.as_deref()).ok_or(Stop::FallbackMissing)?;
-            return Ok((ops::render_name(template, "", &tag, &chip_name), site));
+            let naming = Naming { template: template.to_string(), text: String::new(), order_tag, groups: rule_groups.clone() };
+            return Ok((naming, site_of(None, index)?));
         };
         let text = ops::strip_name(&raw, name_spec.strip_prefix.as_deref(), name_spec.strip_chars)
             .ok_or_else(|| name_unusable(&raw, name_spec))?;
-        let site = site_of(text, index)?;
-        Ok((ops::render_name(&name_spec.template, text, &tag, &chip_name), site))
+        let site = site_of(Some(text), index)?;
+        Ok((Naming { template: name_spec.template.clone(), text: text.to_string(), order_tag, groups: rule_groups.clone() }, site))
     };
 
     // 器件清单只来自性能数据：一个数据块一个器件。光谱是附加数据，有没有都不影响器件的有无
     let mut drafts: Vec<Draft> = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
-        let (name, site) = named(index, block)?;
-        let mut device = DeviceData::new(&name, is_vis, block.rows.len(), spc_length);
+        let (naming, site) = named(index, block)?;
+        // 入座之前先按次序标签给一个名字占位；入座之后按最终槽位重新渲染
+        let mut device = DeviceData::new(&render_name(&naming, &chip_name, &naming.order_tag, index), is_vis, block.rows.len(), spc_length);
         read_performance(&perf_grids, block, perf, header_last, &mut device)?;
-        drafts.push(Draft { device, site, has_spectra: false });
+        drafts.push(Draft { device, site, naming, has_spectra: false });
     }
     // 一个器件都没有：表格不合该格式
     if drafts.is_empty() {
@@ -363,15 +452,16 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
             notices = vec![Notice::SpectraMissing(spec.missing_text().to_string())];
         }
     }
-    let drafts: Vec<DraftDevice> = drafts.into_iter().map(|draft| DraftDevice { device: draft.device, site: draft.site }).collect();
+    let drafts: Vec<DraftDevice> = drafts.into_iter().map(|draft| DraftDevice { device: draft.device, site: draft.site, naming: draft.naming }).collect();
 
     // 片名取自目录名：那个目录就是片子。目录解析时同一个目录的文件要合成一片，把入座前的器件清单带出去。
     // 入座的提示留到合成之后再给，所以这里记的是入座之前的提示
     let group = match cfg.chip_name.dir_up() {
         Some(up) => {
             let mut dir = dir_path_of(ctx.path, up).ok_or(Stop::ChipDirMissing { up })?;
-            // 目录名切段时，片子是"装着这些目录的上一级目录"里取出同一段的那一组
-            if matches!(cfg.chip_name, ChipName::DirNameParts { .. }) {
+            // 目录名切段、或按规则从目录名里取片名时，片子是"装着这些目录的上一级目录"里取出同一个片名的那一组
+            // （一个目录一个器件点、目录名里同时有片名和编号的放法）
+            if matches!(cfg.chip_name, ChipName::DirNameParts { .. } | ChipName::DirRule { .. }) {
                 dir = dir.parent().map(Path::to_path_buf).ok_or(Stop::ChipDirMissing { up: up + 1 })?;
             }
             Some(ChipGroup {
@@ -386,7 +476,7 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
         }
         None => None,
     };
-    let devices = place(&cfg.device_slots, cfg.empty_filter, drafts, &mut notices)?;
+    let devices = place(&cfg.device_slots, cfg.empty_filter, &chip_name, false, drafts, &mut notices)?;
     Ok(Parsed {
         config: cfg.name.clone(),
         attempts: Vec::new(),
@@ -398,32 +488,43 @@ fn run(cfg: &FormatConfig, ctx: &FileContext, grids: &[Grid]) -> Result<Parsed, 
     })
 }
 
-/// 器件入座：先按 empty_filter 去掉空器件，再按槽位映射放进槽位，最后截断无效电压并汇总。
-/// 槽位数放不下而有器件被跳过时记一条提示。
-/// 一个文件自己成一片、同一个目录的文件合成一片，走的都是这一段
-pub fn place(slots: &DeviceSlots, empty_filter: EmptyFilter, drafts: Vec<DraftDevice>, notices: &mut Vec<Notice>) -> Result<Vec<Option<DeviceData>>, Stop> {
+/// 器件入座：先按 empty_filter 去掉空器件，再按槽位映射放进槽位，然后按最终槽位渲染器件名，
+/// 最后截断无效电压并汇总。槽位数放不下而有器件被跳过时记一条提示。
+/// 一个文件自己成一片、同一个目录的文件合成一片，走的都是这一段；`merged` 说明是不是后者
+pub fn place(
+    slots: &DeviceSlots,
+    empty_filter: EmptyFilter,
+    chip: &str,
+    merged: bool,
+    drafts: Vec<DraftDevice>,
+    notices: &mut Vec<Notice>,
+) -> Result<Vec<Option<DeviceData>>, Stop> {
     // 空器件过滤必须在电压截断之前（与旧实现一致）
-    let kept = |draft: &DraftDevice| match empty_filter {
-        EmptyFilter::FilterNoValidPoint => draft.device.u.iter().zip(draft.device.luminance.iter()).any(|(u, l)| *u > 0.0 && *l > 0.0),
-        EmptyFilter::AbsentByLayout => true,
-    };
-    let sites: Vec<Option<usize>> = drafts.iter().map(|draft| draft.site).collect();
-    let found: Vec<Option<DeviceData>> = drafts.into_iter().map(|draft| kept(&draft).then_some(draft.device)).collect();
+    let has_valid_point =
+        |draft: &DraftDevice| draft.device.u.iter().zip(draft.device.luminance.iter()).any(|(u, l)| *u > 0.0 && *l > 0.0);
+    let kept: Vec<Option<DraftDevice>> = drafts
+        .into_iter()
+        .map(|draft| match empty_filter {
+            EmptyFilter::FilterNoValidPoint => has_valid_point(&draft).then_some(draft),
+            EmptyFilter::AbsentByLayout => Some(draft),
+        })
+        .collect();
+    let sites: Vec<Option<usize>> = kept.iter().map(|draft| draft.as_ref().and_then(|draft| draft.site)).collect();
 
-    // 槽位数：配置给定的数字（片子上就那么多槽位），或性能数据的块数。不够数的槽位留空
+    // 槽位数：配置给定的数字（片子上就那么多槽位），或性能数据的块数（被滤掉的器件也占着一个空位）。不够数的槽位留空
     let count = match slots.count {
         Count::Number(n) => n,
-        Count::DeriveBlocks => found.len(),
+        Count::DeriveBlocks => kept.len(),
     };
     // 配置的槽位数放不下的器件：跳过，最后提示一声
     let mut overflow = 0usize;
-    let mut devices: Vec<Option<DeviceData>> = match slots.mapping {
+    let seated: Vec<Option<DraftDevice>> = match slots.mapping {
         Mapping::Order => {
-            overflow = found.len().saturating_sub(count);
-            let mut devices = found;
-            devices.truncate(count);
-            devices.resize(count, None);
-            devices
+            overflow = kept.len().saturating_sub(count);
+            let mut seated = kept;
+            seated.truncate(count);
+            seated.resize(count, None);
+            seated
         }
         Mapping::SiteMinus1 => {
             // 器件编号重复不是测试设备会导出的结果，不去猜哪一块是对的：整个文件不读
@@ -434,17 +535,33 @@ pub fn place(slots: &DeviceSlots, empty_filter: EmptyFilter, drafts: Vec<DraftDe
                 }
             }
             // 编号减一就是槽位：编号跳号时中间的槽位为空，编号超出槽位数的器件跳过
-            let mut devices = vec![None; count];
-            for (site, device) in sites.iter().zip(found) {
+            let mut seated = vec![None; count];
+            for (index, (site, draft)) in sites.iter().zip(kept).enumerate() {
                 match site {
-                    Some(site) if *site < count => devices[*site] = device,
+                    Some(site) if *site < count => seated[*site] = draft,
                     Some(_) => overflow += 1,
+                    // 按编号落位却没有编号：不让器件悄悄消失
+                    None if draft.is_some() => return Err(Stop::SiteMissing { device: index }),
                     None => {}
                 }
             }
-            devices
+            seated
         }
     };
+    // 器件名在这里才定：`{tag}`、`{site}` 用的是器件最终所在的槽位
+    let mut devices: Vec<Option<DeviceData>> = seated
+        .into_iter()
+        .enumerate()
+        .map(|(slot, draft)| {
+            draft.map(|draft| {
+                // 单个文件、按顺序入座时维持切出器件时的次序标签；其余情况取最终槽位的标签
+                let tag = if slots.mapping == Mapping::SiteMinus1 || merged { slots.tags.render(slot) } else { draft.naming.order_tag.clone() };
+                let mut device = draft.device;
+                device.name = render_name(&draft.naming, chip, &tag, slot);
+                device
+            })
+        })
+        .collect();
     for device in devices.iter_mut().flatten() {
         device.remove_invalid_voltage();
         device.calc_summary_data();
@@ -598,7 +715,8 @@ fn read_performance<'a>(grids: &[Cow<'a, Grid>], block: &Block, perf: &Performan
     Ok(())
 }
 
-fn chip_name(spec: &ChipName, ctx: &FileContext) -> Result<String, NotApplicable> {
+/// 片名。`file_caps` / `dir_caps` 是名字规则在这个文件的主干、目录名上取到的内容（写了规则才有）
+fn chip_name(spec: &ChipName, ctx: &FileContext, file_caps: Option<&names::Captures>, dir_caps: Option<&names::Captures>) -> Result<String, NotApplicable> {
     match spec {
         ChipName::FileStem => Ok(ctx.stem.clone()),
         ChipName::FilenameParts { separator, index } => ctx
@@ -614,6 +732,15 @@ fn chip_name(spec: &ChipName, ctx: &FileContext) -> Result<String, NotApplicable
             .nth(*index)
             .map(str::to_string)
             .ok_or(Stop::DirNamePartMissing { separator: separator.clone(), index: *index, up: *up }),
+        // 名字规则捕获的 chip 组（配置校验保证规则里有这一组；没取到说明它写成了可选的）
+        ChipName::FileRule => Ok(file_caps
+            .and_then(|caps| caps.get("chip"))
+            .map(str::to_string)
+            .ok_or(Stop::RuleGroupMissing { dir: false, group: "chip".into(), text: ctx.stem.clone() })?),
+        ChipName::DirRule { up } => Ok(dir_caps
+            .and_then(|caps| caps.get("chip"))
+            .map(str::to_string)
+            .ok_or(Stop::RuleGroupMissing { dir: true, group: "chip".into(), text: dir_name_of(ctx.path, *up).unwrap_or_default() })?),
     }
 }
 
@@ -1005,5 +1132,28 @@ mod tests {
         let csv = vec!["csv".to_string()];
         assert!(has_extension(&csv, "a.CSV"));
         assert!(!has_extension(&csv, "a.xlsx"));
+    }
+
+    /// 按编号落位却有一个器件没有编号：报错，不让它悄悄消失（致命错误，整个文件不读）
+    #[test]
+    fn a_device_without_a_site_cannot_be_seated_by_site() {
+        let slots = DeviceSlots { count: Count::Number(4), mapping: Mapping::SiteMinus1, tags: Tags::Letters };
+        // `lit`：有一个亮度大于 0 的电压点（空器件过滤时留得下来）
+        let draft = |site: Option<usize>, tag: &str, lit: bool| {
+            let mut device = DeviceData::new(tag, false, 2, 0);
+            if lit {
+                device.u = vec![0.0, 3.0];
+                device.luminance = vec![0.0, 100.0];
+            }
+            DraftDevice { device, site, naming: Naming { template: "{tag}@{chip}".into(), text: String::new(), order_tag: tag.into(), groups: Vec::new() } }
+        };
+        let mut notices = Vec::new();
+        let error = place(&slots, EmptyFilter::AbsentByLayout, "W1", false, vec![draft(Some(0), "A", true), draft(None, "B", true), draft(Some(2), "C", true)], &mut notices).unwrap_err();
+        assert_eq!(error, Stop::SiteMissing { device: 1 });
+        assert!(error.is_fatal());
+        // 被空器件过滤掉的器件没有编号也不要紧：它本来就不占槽位
+        let devices = place(&slots, EmptyFilter::FilterNoValidPoint, "W1", false, vec![draft(Some(0), "A", true), draft(None, "B", false), draft(Some(2), "C", true)], &mut notices).unwrap();
+        // 每个器件都有编号时照常入座，名字按最终槽位渲染
+        assert_eq!(devices.iter().map(|device| device.as_ref().map(|device| device.name.as_str())).collect::<Vec<_>>(), [Some("A@W1"), None, Some("C@W1"), None]);
     }
 }

@@ -28,6 +28,11 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// 文件名主干（不含目录与扩展名）
+pub fn file_stem(file_name: &str) -> String {
+    std::path::Path::new(file_name).file_stem().and_then(|s| s.to_str()).map(str::to_string).unwrap_or_else(|| file_name.to_string())
+}
+
 /// 通配里的捕获 `<name>` 在 `text` 里对应到的数字：通配在 `<name>` 处切成前后两段，各按通配匹配，
 /// 夹在中间的那段必须是个（有限的）数字。对不上、或中间不是数字时为 None
 pub fn captured_number(pattern: &str, text: &str, name: &str) -> Option<f64> {
@@ -112,10 +117,10 @@ pub fn parse_site_number(text: &str) -> Option<usize> {
     text.parse::<usize>().ok()
 }
 
-/// 按名称模板生成器件名。占位符只认三个：`{text}` 处理后的来源文本、`{tag}` 槽位标签、`{chip}` 芯片名。
-/// 单趟替换，替换进去的内容不会再被当成占位符；不认识的占位符原样保留（配置校验会拦下）。
-pub fn render_name(template: &str, text: &str, tag: &str, chip: &str) -> String {
-    let mut out = String::with_capacity(template.len() + text.len() + tag.len() + chip.len());
+/// 按名称模板生成名字。占位符 `{name}` 用 `value(name)` 的结果替换；取不到值的占位符原样保留
+/// （配置校验会拦下不认识的占位符）。单趟替换，替换进去的内容不会再被当成占位符
+pub fn render_template(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
@@ -124,11 +129,9 @@ pub fn render_name(template: &str, text: &str, tag: &str, chip: &str) -> String 
             out.push_str(&rest[start..]);
             return out;
         };
-        match &rest[start + 1..end] {
-            "text" => out.push_str(text),
-            "tag" => out.push_str(tag),
-            "chip" => out.push_str(chip),
-            _ => out.push_str(&rest[start..=end]),
+        match value(&rest[start + 1..end]) {
+            Some(replacement) => out.push_str(&replacement),
+            None => out.push_str(&rest[start..=end]),
         }
         rest = &rest[end + 1..];
     }
@@ -136,12 +139,12 @@ pub fn render_name(template: &str, text: &str, tag: &str, chip: &str) -> String 
     out
 }
 
-/// 模板里第一个不认识的占位符（连花括号一起返回）；都认识时返回 None
-pub fn unknown_placeholder(template: &str) -> Option<&str> {
+/// 模板里第一个不在 `known` 里的占位符（连花括号一起返回）；都认识时返回 None
+pub fn unknown_placeholder<'a>(template: &'a str, known: &[&str]) -> Option<&'a str> {
     let mut rest = template;
     while let Some(start) = rest.find('{') {
         let end = rest[start..].find('}').map(|offset| start + offset)?;
-        if !matches!(&rest[start + 1..end], "text" | "tag" | "chip") {
+        if !known.contains(&&rest[start + 1..end]) {
             return Some(&rest[start..=end]);
         }
         rest = &rest[end + 1..];
@@ -247,7 +250,7 @@ mod tests {
         assert_eq!(digit_at("12", 0), Some(1));
         assert_eq!(digit_at("A1", 0), None);
         assert_eq!(digit_at("1", 3), None);
-        assert_eq!(render_name("S{text}@{chip}", "7", "A", "c1"), "S7@c1");
+        assert_eq!(render_template("S{text}", |_| Some("7".to_string())), "S7");
     }
 
     #[test]
@@ -265,13 +268,26 @@ mod tests {
 
     #[test]
     fn name_template_and_slot_letters() {
-        assert_eq!(render_name("{tag}@{chip}", "", "B", "c1"), "B@c1");
-        // 替换进去的内容不会再被当成占位符；不认识的占位符原样保留
-        assert_eq!(render_name("{text}", "{chip}", "A", "c1"), "{chip}");
-        assert_eq!(render_name("{nope}", "x", "A", "c1"), "{nope}");
-        assert_eq!(render_name("a{b", "x", "A", "c1"), "a{b");
-        assert_eq!(unknown_placeholder("{text}@{chip}"), None);
-        assert_eq!(unknown_placeholder("{tag}-{site}"), Some("{site}"));
+        // 占位符 `{name}` 用 `value(name)` 的结果替换；取不到值的占位符原样保留（配置校验会拦下不认识的占位符）
+        let value = |name: &str| [("tag", "B"), ("chip", "c1"), ("text", "7")].iter().find(|(known, _)| *known == name).map(|(_, text)| text.to_string());
+        assert_eq!(render_template("S{text}@{chip}", value), "S7@c1");
+        assert_eq!(render_template("{tag}@{chip}", value), "B@c1");
+        // 替换进去的内容不会再被当成占位符；没有结尾花括号的不算占位符
+        assert_eq!(render_template("{text}", |_| Some("{chip}".to_string())), "{chip}");
+        assert_eq!(render_template("{nope}", value), "{nope}");
+        assert_eq!(render_template("a{b", value), "a{b");
+        assert_eq!(unknown_placeholder("{text}@{chip}", &["text", "tag", "chip"]), None);
+        assert_eq!(unknown_placeholder("{tag}-{site}", &["text", "tag", "chip"]), Some("{site}"));
+        // 名字规则里的命名组也能当占位符；取不到值的原样保留
+        let known = ["text", "tag", "chip", "site", "date"];
+        assert_eq!(unknown_placeholder("R{site}@{chip} {date}", &known), None);
+        assert_eq!(render_template("R{site}@{chip} {date}", |name| match name {
+            "site" => Some("3".to_string()),
+            "chip" => Some("A1".to_string()),
+            "date" => Some(String::new()),
+            _ => None,
+        }), "R3@A1 ");
+        assert_eq!(render_template("R{site}", |_| None), "R{site}");
         // 与电子表格列名相同
         assert_eq!(slot_letters(0), "A");
         assert_eq!(slot_letters(25), "Z");

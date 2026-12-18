@@ -767,7 +767,9 @@ CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
 | `配置要的第 {n} 个网格不存在（文件里共 {m} 个）` | `grid.index` 超出网格个数 | 改 `index`（从 0 起）；文本文件检查 `reader.sections` <!-- Stop::GridMissing --> |
 | `match.min_rows：表格只有 {n} 行，少于要求的 {m} 行`、`match.grid_width：表格宽度为 {n} 列，不在要求的范围内` | 表格特征不符 | 放宽或改对 `match` |
 | `match.header_text：最后一个表头行里找不到 "{x}"` | 表头行里没有这段文字（看的是 `header` 指定的最后一个表头行；每个器件块各带表头的格式看的是第一行表头） | 照样例原文改关键字；表头不在第一行时检查 `header.offset` <!-- Stop::MatchRejected --> |
-| 一条配置校验的文案（如 `performance.fields：by_index 时四个字段都要写列号`） | 变体的补丁让配置不合法 | 按文案改 `variants` 里的字段 <!-- Stop::VariantInvalid --> |
+| 一条配置校验的文案（如 `performance.fields：by_index 时四个字段都要写列号`） | 变体的补丁让配置不合法 | 按文案改 `variants` 里的字段 <!-- Stop::VariantInvalid -->
+| `文件名主干 "{x}" 不符合 files.name 的规则`、`目录名 "{x}" 不符合 files.dir_name 的规则` | 文件名主干 / 目录名对不上配置的名字规则（规则要对整段名字匹配） | 改 `files.name` / `files.dir_name` 的正则表达式 <!-- Stop::NameRuleRejected -->
+| `文件名主干 "{x}" 对上了规则，但没有取到叫 {组} 的一组（规则里这一组不能是可选的）` | 名字对上了规则，但片名 / 编号要用的那一组这次没有取到（规则里写成了可选） | 把这一组改成必选的写法 <!-- Stop::RuleGroupMissing --> |
 | `文件名主干按 "," 切不出第 {n} 段` | 文件名里没有这一段 | 改 `chip_name` 的 `separator` / `index` <!-- Stop::ChipNamePartMissing --> |
 | `取不到数据文件所在目录的名字（…）`、`取不到数据文件上 {n} 级目录的名字（…）` | 片名取自目录名，但文件在盘符根目录下，或往上不够那么多级 | 改 `chip_name` 的 `up`，或换一种来源 <!-- Stop::ChipDirMissing --> |
 | `所在目录按 "-" 切不出第 {n} 段`、`上 {n} 级目录按 "-" 切不出第 {m} 段` | 目录名里没有这一段 | 改 `chip_name` 的 `separator` / `index` <!-- Stop::DirNamePartMissing --> |
@@ -786,7 +788,8 @@ CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
 | `块上方与表头行里找不到含 "{k}" 的列` | 表头文字对不上 | 按样例原文改关键字，或改用 `by_index` <!-- Stop::FieldHeaderMissing --> |
 | `字段在第 {n} 列，超出网格宽度（{m} 列）` | 列号太大 | 改列号；`along_columns` 时列号是转置后的 <!-- Stop::FieldBeyondGrid --> |
 | `光谱容器的配置不完整` | 配置校验已拦下，正常走不到 | 补 `locate` 等 <!-- Stop::SpectraSetupInvalid --> |
-| `器件编号重复：编号 {n} 出现了不止一次` | **致命**：不换下一份配置，整个文件不读 | 两个器件块的编号相同。多半是 `site_number` 取错了位，也可能文件真有问题——和用户确认 <!-- Stop::DuplicateSite --> |
+| `器件编号重复：编号 {n} 出现了不止一次` | **致命**：不换下一份配置，整个文件不读 | 两个器件块的编号相同。多半是 `site_number` 取错了位，也可能文件真有问题——和用户确认 <!-- Stop::DuplicateSite -->
+| `第 {n} 个器件没有编号，按编号落不了位（…）` | **致命**：不换下一份配置，整个文件不读。`device_slots.mapping` 是 `site_minus_1` 时每个器件都要有编号，这个器件没取到 | `performance.site_number` 与 `device_name` 的来源要对得上：名字取常量时，编号不能写 `rest_char` / `rest_number`，改用 `file_rule` / `dir_rule` / `order` <!-- Stop::SiteMissing --> |
 
 ### 提示
 

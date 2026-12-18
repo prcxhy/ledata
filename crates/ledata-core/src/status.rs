@@ -74,6 +74,10 @@ pub enum Stop {
     MatchRejected(String),
     /// 变体补丁合不进基础配置；原因是配置校验的文案
     VariantInvalid(String),
+    /// 文件名主干（`dir` 为真时是目录名）不符合配置的名字规则 `files.name` / `files.dir_name`
+    NameRuleRejected { dir: bool, text: String },
+    /// 文件名主干（或目录名）对上了规则，但没有取到片名、编号要用的那一组（这一组在规则里写成了可选的）
+    RuleGroupMissing { dir: bool, group: String, text: String },
     /// 文件名主干切不出芯片名那一段
     ChipNamePartMissing { separator: String, index: usize },
     /// 片名取自目录名，但取不到那个目录（文件在盘符根目录下，或往上不够那么多级）
@@ -112,6 +116,9 @@ pub enum Stop {
     SpectraSetupInvalid,
     /// 器件编号重复：不是测试设备会导出的结果，不猜哪一块是对的
     DuplicateSite { site: usize },
+    /// 按编号落位，却有一个器件取不到编号（编号写的是从器件名文字里取，而器件名没有来源文字）。
+    /// 配置对得上、但编号与命名的来源不匹配：整个文件不读，不让器件悄悄消失
+    SiteMissing { device: usize },
 }
 
 impl Stop {
@@ -119,7 +126,7 @@ impl Stop {
         match self {
             Stop::Unreadable(_) => Stage::Read,
             Stop::GridMissing { .. } => Stage::Grid,
-            Stop::MatchRejected(_) | Stop::VariantInvalid(_) => Stage::Match,
+            Stop::MatchRejected(_) | Stop::VariantInvalid(_) | Stop::NameRuleRejected { .. } | Stop::RuleGroupMissing { .. } => Stage::Match,
             Stop::ChipNamePartMissing { .. } | Stop::ChipDirMissing { .. } | Stop::DirNamePartMissing { .. } => Stage::ChipName,
             Stop::HeaderBeyondGrid { .. } | Stop::NoBlocks { .. } | Stop::LayoutIncomplete => Stage::Layout,
             Stop::NameCellNotText { .. }
@@ -131,13 +138,13 @@ impl Stop {
             Stop::SiteCharNotDigit { .. } | Stop::SiteNotNumber { .. } | Stop::SiteZero { .. } => Stage::SiteNumber,
             Stop::FieldHeaderMissing { .. } | Stop::FieldBeyondGrid { .. } => Stage::Fields,
             Stop::SpectraSetupInvalid => Stage::Spectra,
-            Stop::DuplicateSite { .. } => Stage::Slots,
+            Stop::DuplicateSite { .. } | Stop::SiteMissing { .. } => Stage::Slots,
         }
     }
 
     /// 致命：配置对得上、数据本身有问题。不换下一份配置，原因要带给用户
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Stop::DuplicateSite { .. })
+        matches!(self, Stop::DuplicateSite { .. } | Stop::SiteMissing { .. })
     }
 }
 
@@ -152,6 +159,14 @@ impl fmt::Display for Stop {
             Stop::Unreadable(reason) => write!(f, "{reason}"),
             Stop::GridMissing { index, total } => write!(f, "配置要的第 {} 个网格不存在（文件里共 {total} 个）", index + 1),
             Stop::MatchRejected(reason) | Stop::VariantInvalid(reason) => write!(f, "{reason}"),
+            Stop::NameRuleRejected { dir: false, text } => write!(f, "文件名主干 \"{text}\" 不符合 files.name 的规则"),
+            Stop::NameRuleRejected { dir: true, text } => write!(f, "目录名 \"{text}\" 不符合 files.dir_name 的规则"),
+            Stop::RuleGroupMissing { dir: false, group, text } => {
+                write!(f, "文件名主干 \"{text}\" 对上了规则，但没有取到叫 {group} 的一组（规则里这一组不能是可选的）")
+            }
+            Stop::RuleGroupMissing { dir: true, group, text } => {
+                write!(f, "目录名 \"{text}\" 对上了规则，但没有取到叫 {group} 的一组（规则里这一组不能是可选的）")
+            }
             Stop::ChipNamePartMissing { separator, index } => {
                 write!(f, "文件名主干按 \"{separator}\" 切不出第 {} 段", index + 1)
             }
@@ -181,6 +196,9 @@ impl fmt::Display for Stop {
             Stop::FieldBeyondGrid { column, width } => write!(f, "字段在第 {} 列，超出网格宽度（{width} 列）", column + 1),
             Stop::SpectraSetupInvalid => write!(f, "光谱容器的配置不完整"),
             Stop::DuplicateSite { site } => write!(f, "器件编号重复：编号 {site} 出现了不止一次"),
+            Stop::SiteMissing { device } => {
+                write!(f, "第 {} 个器件没有编号，按编号落不了位（检查 performance.site_number 与 device_name 的来源是否对得上）", device + 1)
+            }
         }
     }
 }
@@ -250,6 +268,9 @@ mod tests {
             Stop::GridMissing { index: 1, total: 1 },
             Stop::MatchRejected("match.min_rows：…".into()),
             Stop::VariantInvalid("performance.layout…".into()),
+            Stop::NameRuleRejected { dir: false, text: "A1-R1-power".into() },
+            Stop::NameRuleRejected { dir: true, text: "W1 2026".into() },
+            Stop::RuleGroupMissing { dir: false, group: "chip".into(), text: "A1".into() },
             Stop::ChipNamePartMissing { separator: ",".into(), index: 2 },
             Stop::HeaderBeyondGrid { header: Some(3), height: 2 },
             Stop::HeaderBeyondGrid { header: None, height: 0 },
@@ -267,6 +288,7 @@ mod tests {
             Stop::FieldBeyondGrid { column: 7, width: 7 },
             Stop::SpectraSetupInvalid,
             Stop::DuplicateSite { site: 2 },
+            Stop::SiteMissing { device: 2 },
             Stop::ChipDirMissing { up: 1 },
             Stop::DirNamePartMissing { separator: "-".into(), index: 0, up: 2 },
             Stop::NameDirMissing { up: 0 },
@@ -275,14 +297,17 @@ mod tests {
             assert!(!stop.to_string().is_empty(), "{stop:?}");
         }
         assert_eq!(stops.iter().map(Stop::stage).collect::<Vec<_>>(), [
-            Stage::Read, Stage::Grid, Stage::Match, Stage::Match, Stage::ChipName, Stage::Layout, Stage::Layout, Stage::Layout,
-            Stage::Layout, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName,
-            Stage::SiteNumber, Stage::SiteNumber, Stage::SiteNumber, Stage::Fields, Stage::Fields, Stage::Spectra, Stage::Slots,
+            Stage::Read, Stage::Grid, Stage::Match, Stage::Match, Stage::Match, Stage::Match, Stage::Match, Stage::ChipName, Stage::Layout, Stage::Layout,
+            Stage::Layout, Stage::Layout, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName, Stage::DeviceName,
+            Stage::SiteNumber, Stage::SiteNumber, Stage::SiteNumber, Stage::Fields, Stage::Fields, Stage::Spectra, Stage::Slots, Stage::Slots,
             Stage::ChipName, Stage::ChipName, Stage::DeviceName,
         ]);
-        // 只有编号重复是致命的
-        assert_eq!(stops.iter().filter(|stop| stop.is_fatal()).count(), 1);
+        // 致命的只有两种：编号重复、按编号落位却没有编号
+        assert_eq!(stops.iter().filter(|stop| stop.is_fatal()).count(), 2);
         assert_eq!(Stop::DuplicateSite { site: 2 }.to_string(), "器件编号重复：编号 2 出现了不止一次");
+        assert_eq!(Stop::SiteMissing { device: 2 }.to_string(), "第 3 个器件没有编号，按编号落不了位（检查 performance.site_number 与 device_name 的来源是否对得上）");
+        assert_eq!(Stop::NameRuleRejected { dir: false, text: "A1-R1-power".into() }.to_string(), "文件名主干 \"A1-R1-power\" 不符合 files.name 的规则");
+        assert_eq!(Stop::NameRuleRejected { dir: true, text: "W1 2026".into() }.to_string(), "目录名 \"W1 2026\" 不符合 files.dir_name 的规则");
         // 行、列、网格的序号从 1 起说给用户听
         assert_eq!(Stop::GridMissing { index: 2, total: 1 }.to_string(), "配置要的第 3 个网格不存在（文件里共 1 个）");
         assert_eq!(Stop::FieldBeyondGrid { column: 7, width: 7 }.to_string(), "字段在第 8 列，超出网格宽度（7 列）");

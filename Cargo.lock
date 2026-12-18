@@ -2318,6 +2318,7 @@ dependencies = [
  "csv",
  "encoding_rs",
  "rayon",
+ "regex",
  "rust_xlsxwriter",
  "serde",
  "serde_json",

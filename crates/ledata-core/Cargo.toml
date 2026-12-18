@@ -12,6 +12,7 @@ calamine = { workspace = true }
 csv = { workspace = true }
 encoding_rs = { workspace = true }
 rayon = { workspace = true }
+regex = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

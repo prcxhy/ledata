@@ -85,8 +85,8 @@ pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcom
     let candidates: Vec<&Found> = walked
         .files
         .iter()
-        // 比配置要求的深度更深的文件不交给它（内置配置不进子目录）
-        .filter(|found| configs.iter().any(|config| config.files.matches(&found.entry.file_name) && config.files.depth >= found.depth))
+    // 比配置要求的深度更深的文件不交给它（内置配置不进子目录）；写了名字规则的配置，文件名主干、目录名对不上的也不算
+    .filter(|found| configs.iter().any(|config| engine::accepts(config, &found.entry.path, &found.entry.file_name, found.depth)))
         .collect();
     if candidates.is_empty() {
         return Err(CoreError::EmptyDir);
@@ -251,7 +251,7 @@ fn merge(mut parts: Vec<Parsed>) -> Result<(Chip, Option<String>, Vec<Attempt>),
         }
     }
     let mut notices = Vec::new();
-    let devices = engine::place(&first.slots, first.empty_filter, drafts, &mut notices).map_err(ParseError::Data)?;
+    let devices = engine::place(&first.slots, first.empty_filter, &first.name, true, drafts, &mut notices).map_err(ParseError::Data)?;
     if let Some(text) = status::render(&notices, &first.name) {
         if !warnings.contains(&text) {
             warnings.push(text);

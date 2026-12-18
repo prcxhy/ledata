@@ -5,6 +5,7 @@
 use serde::{Deserialize, Deserializer};
 
 use crate::grid::{Cell, Grid};
+use crate::names;
 use crate::ops;
 
 pub type ConfigError = String;
@@ -180,13 +181,24 @@ pub enum ChipName {
         #[serde(default)]
         up: usize,
     },
+    /// 数据文件主干按 `files.name` 规则捕获的 `chip` 组。
+    /// 同一个目录里片名相同的文件合成一片
+    FileRule,
+    /// 数据文件所在（或上 `up` 级）目录的名字按 `files.dir_name` 规则捕获的 `chip` 组。
+    /// 目录解析时，同一个上级目录下取出同一个片名的文件合成一片（目录名里同时有片名和器件编号、
+    /// 一个目录一个器件点的放法也能合成）
+    DirRule {
+        #[serde(default)]
+        up: usize,
+    },
 }
 
 impl ChipName {
-    /// 片名取自目录名时：那是数据文件上第几级目录
+    /// 片子以目录为单位时：那个目录是数据文件上第几级（`file_rule` 时是所在目录——按它所在的目录合成）
     pub fn dir_up(&self) -> Option<usize> {
         match self {
-            ChipName::DirName { up } | ChipName::DirNameParts { up, .. } => Some(*up),
+            ChipName::DirName { up } | ChipName::DirNameParts { up, .. } | ChipName::DirRule { up } => Some(*up),
+            ChipName::FileRule => Some(0),
             _ => None,
         }
     }
@@ -374,6 +386,10 @@ pub enum SiteNumber {
     RestChar { index: usize },
     /// 去前缀后剩余的文本整个是编号：十进制整数，可以是多位数（`Site12` → 12）
     RestNumber,
+    /// 数据文件主干按 `files.name` 规则捕获的 `site` 组（十进制整数，可以多位）
+    FileRule,
+    /// 数据文件所在目录的名字按 `files.dir_name` 规则捕获的 `site` 组
+    DirRule,
     Order,
     #[serde(rename = "none")]
     #[default]
@@ -809,6 +825,13 @@ pub struct Files {
     /// 子目录里比这更深的数据文件不归这份配置
     #[serde(default)]
     pub depth: usize,
+    /// 主数据文件文件名主干的名字规则（正则，整段匹配）。不符合的不算这份配置的文件——在读文件之前就筛掉；
+    /// 命名的捕获组供片名、器件编号、器件名取用
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 目录名的名字规则（正则，整段匹配），用在数据文件所在的目录上
+    #[serde(default)]
+    pub dir_name: Option<String>,
 }
 
 impl Files {
@@ -817,6 +840,13 @@ impl Files {
         let file_name = file_name.to_lowercase();
         self.include.iter().any(|pattern| ops::wildcard_match(&pattern.to_lowercase(), &file_name))
             && !self.exclude.iter().any(|pattern| ops::wildcard_match(&pattern.to_lowercase(), &file_name))
+    }
+
+    /// 这个文件归不归这份配置：文件名通配要匹配，`name` 规则（写了的话）也要匹配文件名主干。
+    /// 目录解析筛候选文件时用（连同目录名规则，见 `engine::accepts`）；单文件解析挑配置只看通配与深度，
+    /// 名字规则不符的记一条停点，让用户看得到原因
+    pub fn accepts(&self, file_name: &str) -> bool {
+        self.matches(file_name) && self.name.as_deref().is_none_or(|rule| names::matches(rule, &ops::file_stem(file_name)).is_some())
     }
 
     /// 每种写法对应的扩展名：最后一个通配符之后、以字面的 `.扩展名` 结尾的都算——`*.txt`、`PEQE.txt`、`export-*.dat`、`*Data,*.xlsx`。
@@ -887,10 +917,12 @@ pub struct Variant {
     pub spectra: Option<SpectraPatch>,
 }
 
-/// 名称模板里只能用认识的占位符
-fn check_template(path: &str, template: &str) -> Result<(), ConfigError> {
-    match ops::unknown_placeholder(template) {
-        Some(unknown) => Err(format!("{path}：不认识的占位符 {unknown}（可用：{{text}} 来源文本、{{tag}} 槽位标签、{{chip}} 芯片名）")),
+/// 名称模板里只能用认识的占位符：三个固定占位符、`{site}`，加上名字规则里的命名组
+fn check_template(path: &str, template: &str, known: &[&str]) -> Result<(), ConfigError> {
+    match ops::unknown_placeholder(template, known) {
+        Some(unknown) => Err(format!(
+            "{path}：不认识的占位符 {unknown}（可用：{{text}} 来源文本、{{tag}} 槽位标签、{{chip}} 芯片名、{{site}} 器件编号，以及名字规则里的命名组）"
+        )),
         None => Ok(()),
     }
 }
@@ -947,6 +979,11 @@ impl FormatConfig {
         Ok(config)
     }
 
+    /// 目录名规则用在哪一级目录上：片名取自目录名时按它的 `up`，否则按器件名的 `up`，都没有就是所在目录
+    pub fn dir_rule_up(&self) -> usize {
+        self.chip_name.dir_up().filter(|_| !matches!(self.chip_name, ChipName::FileRule)).or(self.performance.device_name.up).unwrap_or(0)
+    }
+
     /// 按表格特征命中第一条变体并覆盖对应字段，随后校验组合合法性。
     /// `header` 是第一个性能网格按记录方向摆正后的最后一个表头行（变体的 `when` 可以核对表头文字）
     pub fn resolve(&self, grid: &Grid, header: Option<&[Cell]>) -> Result<FormatConfig, ConfigError> {
@@ -997,9 +1034,48 @@ impl FormatConfig {
         Ok(config)
     }
 
+    /// 器件名模板里可以用的占位符：三个固定占位符、`{site}`，加上两条名字规则里的命名组
+    fn name_placeholders(&self) -> Vec<String> {
+        let mut known: Vec<String> = ["text", "tag", "chip", "site"].iter().map(|name| (*name).to_string()).collect();
+        for rule in [&self.files.name, &self.files.dir_name].into_iter().flatten() {
+            known.extend(names::group_names(rule).unwrap_or_default());
+        }
+        known
+    }
+
     /// 维度之间的组合合法性
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.reader.check("reader")?;
+        // 名字规则：写得出来才行（整段匹配的正则）
+        for (path, rule) in [("files.name", &self.files.name), ("files.dir_name", &self.files.dir_name)] {
+            if let Some(rule) = rule {
+                names::group_names(rule).map_err(|error| format!("{path}：正则表达式无法解析：{}", names::error_text(&error)))?;
+            }
+        }
+        // 片名、编号取自名字规则：规则要在，约定的那一组也要在
+        let needs_rule = |path: &str, source: &str, rule: Option<&String>, field: &str, group: &str| -> Result<(), ConfigError> {
+            match rule {
+                Some(rule) if names::group_names(rule).is_ok_and(|groups| groups.iter().any(|name| name == group)) => Ok(()),
+                _ => Err(format!("{path}：{source} 需要 files.{field} 的名字规则，且规则里要有叫 {group} 的捕获组（例如 (?<{group}>…)）")),
+            }
+        };
+        match &self.chip_name {
+            ChipName::FileRule => needs_rule("chip_name", "file_rule", self.files.name.as_ref(), "name", "chip")?,
+            ChipName::DirRule { .. } => needs_rule("chip_name", "dir_rule", self.files.dir_name.as_ref(), "dir_name", "chip")?,
+            _ => {}
+        }
+        match self.performance.site_number {
+            SiteNumber::FileRule => needs_rule("performance.site_number", "file_rule", self.files.name.as_ref(), "name", "site")?,
+            SiteNumber::DirRule => needs_rule("performance.site_number", "dir_rule", self.files.dir_name.as_ref(), "dir_name", "site")?,
+            // 按编号落位时，编号从器件名的来源文字里取、名字来源却不去文字：一定取不到，配置加载时就拦下
+            // （按顺序入位时编号用不上，这样的组合照旧允许）
+            SiteNumber::RestChar { .. } | SiteNumber::RestNumber
+                if self.performance.device_name.source == NameSource::Constant && self.device_slots.mapping == Mapping::SiteMinus1 =>
+            {
+                return Err("performance.site_number：rest_char / rest_number 从器件名的来源文字里取编号，device_name.source 不能是 constant（编号在文件名或目录名里时写 file_rule / dir_rule）".into());
+            }
+            _ => {}
+        }
         let perf = &self.performance;
         match perf.layout.kind {
             LayoutKind::ColumnBands => {
@@ -1038,14 +1114,16 @@ impl FormatConfig {
         if name.source == NameSource::PairedGridName && !same_file {
             return Err("performance.device_name.source：paired_grid_name 需要 spectra.container 为 same_file_grids（名字取自同文件里与器件配对的光谱网格）".into());
         }
+        let placeholders = self.name_placeholders();
+        let known: Vec<&str> = placeholders.iter().map(String::as_str).collect();
         if name.source == NameSource::PairedGridName {
             // 没有配对光谱网格的器件是正常情况（光谱缺失），必须给得出名字
             let fallback = name.fallback.as_deref().ok_or("performance.device_name.fallback：source 为 paired_grid_name 时必须给出 fallback，例如 \"{tag}@{chip}\"")?;
-            check_template("performance.device_name.fallback", fallback)?;
+            check_template("performance.device_name.fallback", fallback, &known)?;
         } else if name.fallback.is_some() {
             return Err("performance.device_name.fallback：只有 source = paired_grid_name 用得到 fallback；其他来源拿不到文本说明表格不合该格式".into());
         }
-        check_template("performance.device_name.template", &name.template)?;
+        check_template("performance.device_name.template", &name.template, &known)?;
         // 字段的写法要与定位方式一致
         let by_header = matches!(perf.fields.u, FieldLoc::Header(_));
         let consistent = [&perf.fields.u, &perf.fields.j, &perf.fields.luminance, &perf.fields.eqe]
@@ -1083,7 +1161,7 @@ impl FormatConfig {
             }
         }
         if self.device_slots.mapping == Mapping::SiteMinus1 && matches!(perf.site_number, SiteNumber::Order | SiteNumber::Unspecified) {
-            return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char、rest_number）".into());
+            return Err("device_slots.mapping：site_minus_1 需要 performance.site_number 给出编号（如 rest_char、rest_number、file_rule、dir_rule）".into());
         }
 
         let spectra = &self.spectra;
@@ -1306,9 +1384,36 @@ mod tests {
 
     #[test]
     fn name_template_placeholders_are_checked() {
-        let name = "\"device_name\": { \"source\": \"block_first_cell\", \"template\": \"D{text}@{site}\" }";
+        // 不认识的占位符拦下
+        let name = "\"device_name\": { \"source\": \"block_first_cell\", \"template\": \"D{text}@{slot}\" }";
         let err = parse(&performance(&[ROW_BANDS_OK, FIELDS, name])).unwrap_err();
-        assert!(err.starts_with("performance.device_name.template") && err.contains("{site}"), "{err}");
+        assert!(err.starts_with("performance.device_name.template") && err.contains("{slot}"), "{err}");
+        // {site} 是固定占位符
+        let with_site = "\"device_name\": { \"source\": \"block_first_cell\", \"template\": \"D{text}-{site}\" }";
+        assert!(parse(&performance(&[ROW_BANDS_OK, FIELDS, with_site])).is_ok());
+        // 名字规则里的命名组可以用；规则里没有的不行
+        let with_rule = |rule: &str, template: &str| {
+            let name = format!("\"device_name\": {{ \"source\": \"constant\", \"template\": \"{template}\" }}");
+            FormatConfig::parse(&format!(
+                "{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"], \"name\": \"{rule}\" }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, \"match\": {{ \"grid_width\": 4 }}, \"performance\": {{ {ROW_BANDS_OK}, {FIELDS}, {name} }} }}"
+            ))
+        };
+        assert!(with_rule("(?<chip>.+)-(?<date>[0-9]+)", "{chip} {date}").is_ok());
+        let err = with_rule("(?<chip>.+)", "{date}").unwrap_err();
+        assert!(err.starts_with("performance.device_name.template") && err.contains("{date}"), "{err}");
+    }
+
+    #[test]
+    fn name_rules_must_compile() {
+        for (field, bad) in [("name", "(?<chip>.+"), ("dir_name", "A(")] {
+            let text = format!("{{ \"name\": \"t\", \"files\": {{ \"include\": [\"*.csv\"], \"{field}\": \"{bad}\" }}, \"reader\": {{ \"kind\": \"spreadsheet\" }}, \"match\": {{ \"grid_width\": 4 }}, {} }}", performance(&[ROW_BANDS_OK, FIELDS, NAME]));
+            let err = FormatConfig::parse(&text).unwrap_err();
+            assert!(err.starts_with(&format!("files.{field}：正则表达式无法解析：regex parse error")), "{err}");
+            assert!(!err.contains('\n'), "{err}");
+            // 整段匹配的写法（带 ^ $）也合法
+            let good = text.replace(bad, "^(?<chip>.+)$");
+            assert!(FormatConfig::parse(&good).is_ok());
+        }
     }
 
     #[test]
@@ -1533,7 +1638,7 @@ mod tests {
     #[test]
     fn extensions_come_from_literal_suffixes() {
         let of = |include: &[&str]| {
-            let files = Files { include: include.iter().map(|pattern| pattern.to_string()).collect(), exclude: Vec::new(), depth: 0 };
+            let files = Files { include: include.iter().map(|pattern| pattern.to_string()).collect(), exclude: Vec::new(), depth: 0, name: None, dir_name: None };
             files.extensions().map(str::to_string).collect::<Vec<_>>()
         };
         assert_eq!(of(&["*.xlsx", "PEQE.txt", "export-*.dat", "*Data,*.xlsx", "RESULT.XLSX", "a?b.csv"]), ["xlsx", "txt", "dat", "xlsx", "XLSX", "csv"]);
