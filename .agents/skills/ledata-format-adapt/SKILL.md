@@ -73,13 +73,13 @@ LEData 读测试数据不靠写死的代码，靠**格式配置**：一份 JSON 
 按下面的顺序定，每一步只依赖前面各步的结论（字段含义见"配置规范"）：
 
 1. **读取器与编码**：电子表格（xlsx / xls / xlsm / xlsb / ods）用 `spreadsheet`；文本文件用 `text`，定分列符、编码。
-2. **文件范围**：`files.include` 只匹配这种格式的文件——写固定的文件名（如 `PEQE.txt`），或带这种格式独有片段的通配（如 `*Data,*.xlsx`、`*-PEQE.txt`）。**不要写 `*.txt`、`*.csv` 这类宽通配**：内置的文本参考格式也认 `*.txt`，别的软件也常导出 txt / csv。宽通配的配置会去试每一个文本文件：读不出来的刷一屏报错；"读得出来"的更糟——别的格式的数据被按错误的列读出来，一个错都不报。用户的文件要改名才分得开时，和用户约定一个固定的片段（如 `器件2-PEQE.txt`），include 写 `*-PEQE.txt`。数据文件在子目录里时，`files.depth` 写要往下找的层数（默认只看打开的这一层）。
-3. **芯片名**：`chip_name`。文件名分不清片子（例如都叫 `PEQE.txt`）而目录名能分清时，取自目录名——见"配置规范"里"片子的单位"和几种常见的数据组织。
+2. **文件范围**：`files.include` 只匹配这种格式的文件——写固定的文件名（如 `PEQE.txt`），或带这种格式独有片段的通配（如 `*Data,*.xlsx`、`*-PEQE.txt`）。**不要写 `*.txt`、`*.csv` 这类宽通配**：内置的文本参考格式也认 `*.txt`，别的软件也常导出 txt / csv。宽通配的配置会去试每一个文本文件：读不出来的刷一屏报错；"读得出来"的更糟——别的格式的数据被按错误的列读出来，一个错都不报。用户的文件要改名才分得开时，和用户约定一个固定的片段（如 `器件2-PEQE.txt`），include 写 `*-PEQE.txt`。数据文件在子目录里时，`files.depth` 写要往下找的层数（默认只看打开的这一层）。通配写不出文件名的规律时（如"不以 `-power`、`-sd` 结尾的才是性能文件"），加 `files.name` 名字规则（正则）：对不上规则的文件在读之前就筛掉，`include` 也可以相应放宽。
+3. **芯片名**：`chip_name`。文件名分不清片子（例如都叫 `PEQE.txt`）而目录名能分清时，取自目录名；片名在文件名或目录名的中间时，用名字规则取（`file_rule` / `dir_rule`）——见"配置规范"里"片子的单位"和几种常见的数据组织。
 4. **记录方向与块布局**：`record_axis` → `layout` → `header` → `data` 规则。
 5. **四个字段**：`fields`；单位与 LEData 口径不同的，写 `unit_scale`（EQE 是小数、电流密度是 A/cm² 这类情况）。
-6. **器件名与编号**：`device_name`、`site_number`（来源可以是表格里的内容、目录名或文件名主干）。
+6. **器件名与编号**：`device_name`、`site_number`（来源可以是表格里的内容、目录名、文件名主干，或名字规则里的 `site` 组）。
 7. **槽位**：`device_slots`。
-8. **光谱**：`spectra`。同文件的直接配；独立文件时一个片子一个文件的用 `external_file`（光谱文件写进 `files.exclude`），每个电压点一个文件的用 `external_per_point`（通配里用 `<u>` 标出电压）。
+8. **光谱**：`spectra`。同文件的直接配；独立文件时一个片子一个文件的用 `external_file`（光谱文件写进 `files.exclude`），每个电压点一个文件的用 `external_per_point`（通配里用 `<u>`、或正则里用 `(?<u>…)` 标出电压）。
 9. **附加规则**：`match`（见下一行）、`variants`、`empty_filter`、`transforms`。
    - `match`：按列号取字段的配置**必须写** `grid_width` 或 `header_text` 其一（不写校验不过）。引擎不检查"读出来的数据像不像话"，按列号取字段时几乎什么表都能"读出来"。`grid_width`（列数）最省事；列数可能变的格式用 `header_text`（表头里最稳定的词）把别的文件挡在「格式识别」这一步。
    - `priority` 不要轻易加：它让这份配置排到内置配置前面，加了就必须做 ⑥ 的第 5 步。
@@ -159,8 +159,27 @@ c1 表格的格式不受支持
 | `include` | 文件名通配数组（不分大小写；`*` 任意长度、`?` 单个字符），如 `["PEQE.txt"]`、`["*Data,*.xlsx"]`、`["my-device-*.csv"]`。只匹配这种格式的文件，不要写 `*.txt`、`*.csv`（见"适配流程"③） |
 | `exclude` | 可选。从 include 里再排除的通配。独立的光谱文件要写在这里，否则会被当成主数据文件去解析。注意它只管这份配置：别的配置（包括内置的）照样会去试那些文件 |
 | `depth` | 可选，默认 0。打开文件夹时连子目录一起找，写几层就找几层（1 = 连下一层的子目录）。默认只看打开的这一层，和内置配置一样；用户的目录是"一层目录下放各器件的数据文件"这类结构时才写 |
+| `name` | 可选。主数据文件**文件名主干的名字规则**（正则，对整段主干匹配）。对不上的文件不归这份配置，在读文件之前就筛掉；命名的捕获组给片名、编号、器件名用。见下面的"名字规则" |
+| `dir_name` | 可选。数据文件**所在目录名**的名字规则，写法同上；规则也可以用在上一级目录名上，见 `chip_name` 的 `dir_rule` 与 `site_number` 的 `dir_rule` |
 
 `include` 里以字面 `.扩展名` 结尾的写法（`*.txt`、`PEQE.txt`、`export-*.dat`、`*Data,*.xlsx`）决定这种格式能打开的扩展名；App"打开文件"对话框的文件类型由所有可用配置的扩展名汇总而来。`*`、`data*`、`*.t?t` 这类结尾不是字面扩展名的写法不产生扩展名，对话框里选不到那种文件。
+
+**名字规则**（`files.name`、`files.dir_name`，以及光谱定位的 `stem_regex`）是一条正则表达式，对文件名主干或目录名**整段**匹配：不用写 `^` `$`（写了也不碍事），前后多一个字符都不算。命名的捕获组 `(?<名字>…)` 给出各段的内容，其中三个组名有专门的含义：
+
+| 组名 | 含义 | 谁用 |
+| --- | --- | --- |
+| `chip` | 片子名 | `chip_name` 的 `file_rule` / `dir_rule` |
+| `site` | 器件编号（十进制正整数，可以多位） | `site_number` 的 `file_rule` / `dir_rule` |
+| `u` | 电压（每个电压一个光谱文件时） | `spectra.locate.stem_regex` |
+
+其他命名组可以在器件名模板里直接当占位符用（如 `{date}`）。几条口径：
+
+- **区分大小写**（通配不分大小写）。要不分大小写，规则开头写 `(?i)`。
+- 编号写 `[0-9]`，不要写 `\d`（`\d` 连全角数字也认）。JSON 里反斜杠要写两个：`"[0-9]"` 不用转义，`"\\d"` 要。
+- 一个组名在规则里只能出现一次。要它可有可无，把整组写成可选的：`(?:-R(?<site>[0-9]+))?`——这次没取到时，用它的 `chip_name` / `site_number` 会停在「格式识别」。
+- 规则编译不过，配置加载时就拦下：`files.name：正则表达式无法解析：…`。
+
+例如 `"name": "(?<chip>[A-Za-z]+[0-9]+)-R(?<site>[0-9]+)-[0-9]{6}-[0-9]{6}"` 认下 `A3-R3-261217-171034`（片名 `A3`、编号 `3`），不认 `A3-R3-261217-171034-power`（整段对不上）。单独打开一个对不上规则的文件、加 `--debug` 时，原因是"文件名主干 … 不符合 files.name 的规则"。
 
 ### `reader`——怎么把文件读成表格
 
@@ -206,8 +225,10 @@ c1 表格的格式不受支持
 - `{ "source": "filename_parts", "separator": ",", "index": 2 }`：文件名主干按 `separator` 切，取第 `index` 段。
 - `{ "source": "dir_name", "up": 1 }`：数据文件上 `up` 级目录的名字（`up` 默认 0，即所在目录）。
 - `{ "source": "dir_name_parts", "separator": "-", "index": 0, "up": 0 }`：上 `up` 级目录的名字按 `separator` 切，取第 `index` 段。
+- `{ "source": "file_rule" }`：`files.name` 规则里捕获的 `chip` 组。
+- `{ "source": "dir_rule", "up": 1 }`：数据文件上 `up` 级目录的名字按 `files.dir_name` 规则捕获的 `chip` 组（`up` 默认 0，即所在目录）。
 
-**片子的单位**：片名取自文件名（前两种）时，一个数据文件是一片。片名取自目录名（后两种）时，**那个目录就是片子**——打开文件夹时，落在同一个目录下的数据文件合成一片（各文件的器件合到一起再入座；目录名切段时，同一个目录下取出同一段的合成一片）。按路径认目录，不按名字认：两个批次下各有一个同名的器件目录，是两片。
+**片子的单位**：片名取自文件名主干或它的切段（前两种）时，一个数据文件是一片。片名取自文件名规则（`file_rule`）时，**同一个目录里片名相同的文件合成一片**。片名取自目录名、目录名切段或目录名规则（后三种）时，**那个目录就是片子**——打开文件夹时，落在同一个目录下的数据文件合成一片（各文件的器件合到一起再入座）；目录名切段、或按目录名规则取片名时，是同一个上级目录下取出同一个片名的合成一片。按路径认目录，不按名字认：两个批次下各有一个同名的器件目录，是两片。
 
 几种常见的数据组织：
 
@@ -217,6 +238,8 @@ c1 表格的格式不受支持
 | 加了一级玻片目录：`Wafer-1\2\PEQE.txt`、`Wafer-1\2-2\PEQE.txt` | `depth: 1`；`chip_name: dir_name`（`up: 1`）；`device_name.source: dir_name`、模板 `{text}@{chip}` | 一片 `Wafer-1`，器件名取器件点目录名；只打开其中一个器件点目录时，是同一片里的一个器件 |
 | 器件点目录名共用标识：`W1-D1\PEQE.txt`、`W1-D2\PEQE.txt` | `depth: 1`；`chip_name: dir_name_parts`（`-` 第 0 段）；`device_name.source: dir_name` | 按标识合成一片，器件名是完整目录名 |
 | 一个目录里平铺几个文件：`Wafer-1\D1.txt`、`Wafer-1\D2.txt` | 不用递归；`chip_name: dir_name`；`device_name.source: file_stem` | 一片 `Wafer-1`，器件名取文件名主干 |
+| 每个器件点一个文件，文件名里带片名和编号：`A3\A3-R3-….csv`、`A3\A3-R4-….csv` | `depth: 1`；`files.name` 写名字规则；`chip_name: file_rule`；`site_number: file_rule`；器件名用 `{ "source": "constant", "template": "R{site}@{chip}" }` | 一个目录一片（`A3`），器件按编号入座。见示例 8 |
+| 器件点目录名里同时有片名和编号：`W1-R1\PEQE.txt`、`W1-R2\PEQE.txt` | `depth: 1`；`files.dir_name` 写名字规则；`chip_name: dir_rule`；`site_number: dir_rule` | 取同一个片名的合成一片（`W1`），器件按编号入座 |
 
 用"打开文件"打开单个数据文件时只用到名字这一半：片名、器件名取自它所在的目录，不涉及递归与合成。
 
@@ -290,7 +313,7 @@ c1 表格的格式不受支持
 | --- | --- |
 | `source` | 必填，见下 |
 | `strip_prefix` / `strip_chars` | 可选，二选一：去掉来源文本开头的这段文字，或去掉开头 n 个字符。剩下的文字是 `{text}` |
-| `template` | 必填。占位符 `{text}`（处理后的来源文本）、`{tag}`（槽位标签）、`{chip}`（芯片名） |
+| `template` | 必填。占位符见下面"模板里的占位符" |
 | `fallback` | 只有 `paired_grid_name` 用得到：该器件没有配对的光谱网格时的模板 |
 | `up` | 只有 `dir_name` 用得到：取数据文件上 `up` 级目录的名字（默认 0，即所在目录） |
 
@@ -303,9 +326,21 @@ c1 表格的格式不受支持
 | `paired_grid_name` | 与器件按序配对的光谱网格的名字（需要 `spectra.container` 是 `same_file_grids`，并给出 `fallback`） |
 | `dir_name` | 数据文件所在目录的名字（`{ "source": "dir_name", "up": 1, … }` 取上一级目录）——一个目录一个器件时用 |
 | `file_stem` | 数据文件自己的名字（主干）——一个目录里平铺几个文件、一个文件一个器件时用 |
-| `constant` | 不取数据，直接套模板（可用 `{tag}`、`{chip}`） |
+| `constant` | 不取数据，直接套模板（可用 `{tag}`、`{chip}`、`{site}` 和命名组；编号由 `site_number` 自己取，如 `file_rule`） |
 
 `dir_name`、`file_stem` 和其他来源一样，可以配 `strip_prefix` / `strip_chars`，再由 `site_number` 从剩下的文字里取编号（例如目录名 `D3` 去掉 `D` 得到 3，按号入座）。
+
+**模板里的占位符**：
+
+| 占位符 | 含义 |
+| --- | --- |
+| `{text}` | 处理后的来源文本 |
+| `{tag}` | 槽位标签（`device_slots.tags`）。**按编号入座（`site_minus_1`）、或几个文件合成一片时，是器件最终所在槽位的标签**；单个文件按顺序入座时，是切出器件时的次序标签 |
+| `{chip}` | 芯片名 |
+| `{site}` | 器件编号 = 最终槽位号 + 1，始终是数字 |
+| `{组名}` | 名字规则（`files.name`、`files.dir_name`）里其他命名组捕获到的内容，如 `{date}` |
+
+不认识的占位符校验时报错，文案里列出可用的。
 
 **`site_number`**——器件编号，决定器件落在哪个槽位（配合 `device_slots.mapping`）：
 
@@ -314,7 +349,11 @@ c1 表格的格式不受支持
 | `{ "from": "rest_char", "index": 0 }` | 去前缀后剩余文本的第 index 个字符，必须是数字（只能是一位数 0–9） |
 | `{ "from": "rest_number" }` | 剩余文本整个是编号，十进制整数，可以多位（`Site12` → 12） |
 | `{ "from": "order" }` | 按出现顺序：0、1、2…… |
+| `{ "from": "file_rule" }` | `files.name` 规则里捕获的 `site` 组，十进制整数，可以多位 |
+| `{ "from": "dir_rule" }` | `files.dir_name` 规则里捕获的 `site` 组。规则用在数据文件上哪一级目录的名字上：片名取自目录名（`dir_name`、`dir_name_parts`、`dir_rule`）时按它的 `up`；否则器件名取自目录名时按器件名的 `up`；都没有就是所在目录 |
 | `{ "from": "none" }`（默认，可以不写） | 不取编号 |
+
+编号与器件名**各自独立计算**：编号只看 `site_number`，器件名的来源是什么不影响。只有 `rest_char` / `rest_number` 要从器件名的来源文字里取，所以按编号入座（`site_minus_1`）的配置里，器件名来源不能是 `constant`（一定取不到，校验就拦下）；编号在文件名或目录名里时写 `file_rule` / `dir_rule`。按编号入座却有一个器件取不到编号，是致命错误，整个文件不读。
 
 ### `spectra`——光谱
 
@@ -339,15 +378,18 @@ c1 表格的格式不受支持
 | `same_file_grids` + `from_index` | 同一个文件里，从第 `from_index` 个网格起每个网格一张光谱表，与器件按序配对 | 器件布局不能是 `per_grid` |
 | `same_grid_region` + `start_row`、`start_column` | 与性能同一张网格里，从该坐标起的右下角区域（末尾整行、整列为空的不算）。每网格一个器件时各器件网格里各有一块；否则整块区域装着全部器件 | `layout = per_grid` 时 `device_split` 用 `per_grid`，否则用 `per_row_group` / `per_column_group` / `single` |
 | `external_file` + `reader` | 独立的**文本**文件，用 `locate` 找。读取器分节且 `device_split = per_grid` 时一节一个器件，否则整个文件是一张表 | `reader.kind` 必须是 `text`；必须给 `locate` |
-| `external_per_point` + `reader` | **每个电压点一个**文本文件（如 `P 3.00V.txt`），用 `locate` 找出全部文件，各文件按电压值对齐到器件的电压点上。每个文件是一张"只有一个电压点"的光谱表，`axis` / `coordinate` 的规则同上 | `reader.kind` 必须是 `text`；`locate.strategy` 是 `name_pattern`，通配里用 `<u>` 标出电压；性能布局是 `whole_grid`（一个文件一个器件）；不写 `device_split` |
+| `external_per_point` + `reader` | **每个电压点一个**文本文件（如 `P 3.00V.txt`），用 `locate` 找出全部文件，各文件按电压值对齐到器件的电压点上。每个文件是一张"只有一个电压点"的光谱表，`axis` / `coordinate` 的规则同上 | `reader.kind` 必须是 `text`；`locate.strategy` 是 `name_pattern`，通配里用 `<u>`（或正则里用 `(?<u>…)`）标出电压；性能布局是 `whole_grid`（一个文件一个器件）；不写 `device_split` |
 
 **通配里的捕获 `<u>`**（只有 `external_per_point` 用）：`{stem}`、`{chip}` 是把数据文件的名字代进通配；`<u>` 反过来，是从光谱文件名里取出一个数字，它就是这个文件的电压。`"stem_glob": "P*<u>V"` 匹配 `P 3.00V`、`P10.00V`，电压取 3、10。通配照设备实际起的文件名写：不变的部分（字母、空格）照写，会变的部分用 `*`；`<u>` 处不是数字的文件不算。`<`、`>` 在 Windows 文件名里非法，不会和字面文字混淆。多个文件的电压按**数值**归到最接近的电压点上，不受文件名排序的影响。
+
+**正则写法 `stem_regex`**：通配写不出文件名的规律时用它（与 `stem_glob` 二选一），口径同"名字规则"——对整段主干匹配、区分大小写；`{stem}`、`{chip}` 按字面代入，代入内容里的正则符号不算数。逐点光谱把电压标在 `u` 组里：`"stem_regex": "P ?(?<u>[0-9.]+)V"`。两种写法读出的结果相同（示例 7 两种写法都给了）。
 
 **`locate`**（`external_file`、`external_per_point` 需要）——在数据文件所在目录里找：
 
 | 字段 | 说明 |
 | --- | --- |
-| `strategy` + `stem_glob` | `name_pattern`：按文件名主干匹配通配，`{stem}` 是数据文件的主干、`{chip}` 是芯片名。`external_file` 下多个匹配取文件名排序后的第一个；`external_per_point` 下全部都要 |
+| `strategy` + `stem_glob` | `name_pattern`：按文件名主干匹配通配，`{stem}` 是数据文件的主干、`{chip}` 是芯片名（与 `stem_regex` 二选一）。`external_file` 下多个匹配取文件名排序后的第一个；`external_per_point` 下全部都要 |
+| `strategy` + `stem_regex` | `name_pattern`：按文件名主干匹配一条正则（与 `stem_glob` 二选一），写法见"名字规则"；`{stem}`、`{chip}` 同样按字面代入。匹配到多个、全部都要的规则同上一行 |
 | `strategy` + `extensions` | `same_stem`：与数据文件同主干、扩展名不同的文件。必须给 `extensions` |
 | `extensions` | 可选。光谱文件的扩展名，`name_pattern` 下为空表示不限 |
 
@@ -391,7 +433,7 @@ c1 表格的格式不受支持
 | `mapping` | `order`（默认）：第 i 个器件放第 i 个槽位；`site_minus_1`：槽位 = 编号 − 1，编号跳号时中间的槽位为空。**用 `site_minus_1` 就必须给 `site_number`** |
 | `tags` | 槽位标签，用在器件名的 `{tag}` 里：`letters`（默认，A、B、…）、`numbers`（1、2、…） |
 
-器件多于槽位数时多出的跳过并提示；`site_minus_1` 下两个器件编号相同是致命错误，整个文件不读。
+器件多于槽位数时多出的跳过并提示；`site_minus_1` 下两个器件编号相同、或有一个器件取不到编号，是致命错误，整个文件不读。
 
 ### `empty_filter`——空器件
 
@@ -428,24 +470,29 @@ c1 表格的格式不受支持
 | `reader.numbers` | 小数点是逗号时，千分位分隔符不能再是逗号 |
 | `match` | `fields` 按列号定位（`by_index`）时必须写 `grid_width` 或 `header_text` 其一 |
 | `match.header_text`、`variants[].when.header_text` | 表头文字不能是空的或只有空白 |
+| `files.name`、`files.dir_name` | 正则表达式要能编译 |
+| `chip_name` | `file_rule` 需要 `files.name` 的规则里有叫 `chip` 的捕获组；`dir_rule` 需要 `files.dir_name` 的规则里有 |
 | `performance.layout.band_width` | `column_bands` 必须指定大于 0 的列块宽度 |
 | `performance.layout.separator` | `row_bands` 必须指定块分隔方式 |
 | `performance.grid` | `layout = per_grid` 必须配 `grid.select = all`，反之亦然 |
 | `performance.device_name` | `strip_prefix` 与 `strip_chars` 只能指定其中一个 |
 | `performance.device_name` | `source = constant` 用不到 `strip_prefix` / `strip_chars` |
 | `performance.device_name.up` | 只有 `source = dir_name` 用得到 |
-| `performance.device_name.template` | 占位符只能是 `{text}`、`{tag}`、`{chip}` |
+| `performance.device_name.template` | 占位符只能是 `{text}`、`{tag}`、`{chip}`、`{site}` 和名字规则里的命名组 |
 | `performance.device_name.source` | `paired_grid_name` 需要 `spectra.container` 为 `same_file_grids` |
 | `performance.device_name.fallback` | `source = paired_grid_name` 时必须给出；其他来源不能给 |
 | `performance.fields` | `by_index` 时四个字段都要写列号；`by_header_text` 时都要写表头文字 |
 | `performance.header` | `by_header_text` 需要至少一行表头（`size` 不能为 0）；写了 `match.header_text` 时也是 |
 | `performance.unit_scale.u` / `.j` / `.luminance` / `.eqe` | 换算系数必须是有限的正数 |
-| `device_slots.mapping` | `site_minus_1` 需要 `site_number` 给出编号（`rest_char`、`rest_number`） |
+| `performance.site_number` | `file_rule` / `dir_rule` 需要对应规则里有叫 `site` 的捕获组；`device_slots.mapping = site_minus_1` 且 `device_name.source = constant` 时不能是 `rest_char` / `rest_number` |
+| `device_slots.mapping` | `site_minus_1` 需要 `site_number` 给出编号（`rest_char`、`rest_number`、`file_rule`、`dir_rule`） |
 | `spectra.container` | `layout = per_grid` 时光谱不能再取自 `same_file_grids`，改用 `same_grid_region` 或 `external_file` |
 | `spectra.container` | `external_per_point` 只支持 `layout = whole_grid`（一个文件一个器件）的性能布局 |
 | `spectra.container.reader` | `external_file`、`external_per_point` 里只能放文本读取器（`kind = text`） |
 | `spectra.locate` | `external_file`、`external_per_point` 必须给 `locate` |
-| `spectra.locate.stem_glob` | `name_pattern` 必须给 `stem_glob`；`external_per_point` 的通配里要有且只有一个 `<u>`，别的 `<…>` 占位符不认识 |
+| `spectra.locate` | `name_pattern` 下 `stem_glob`（通配）与 `stem_regex`（正则）二选一，必须给一个 |
+| `spectra.locate.stem_glob` | `external_per_point` 的通配里要有且只有一个 `<u>`，别的 `<…>` 占位符不认识 |
+| `spectra.locate.stem_regex` | 正则表达式要能编译；`external_per_point` 的正则里要有 `u` 捕获组 |
 | `spectra.locate.extensions` | `same_stem` 必须给 `extensions` |
 | `spectra.container.reader.sections` | 光谱按 `per_grid` 切分时读取器要能分节 |
 | `spectra.device_split` | `same_grid_region`：`per_grid` 布局用 `per_grid`，否则用 `per_row_group` / `per_column_group` / `single`；`external_per_point` 不能写 |
@@ -723,6 +770,66 @@ CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
 
 结果：一片 `Wafer-1`，器件名取自目录名（`D1@Wafer-1`、`D2@Wafer-1`…）；每个器件的光谱行与它的电压点一一对应，拖到 1 V 看到的就是 `P 1.00V.txt`；电流密度换算成了 mA/cm²。只想让每个器件点各成一片时，把 `chip_name` 改成 `{ "source": "dir_name" }`、器件名改用 `{ "source": "constant", "template": "{tag}@{chip}" }`。几个器件点里有的没有光谱文件，会提示"`PEQE` 光谱文件缺失"，性能数据照常读。
 
+光谱定位也可以用正则写：把 `locate` 那一行换成下面这样，读出的结果相同。正则还能写出通配写不出的限制——这里 `P` 后面至多一个空格、电压不带负号（通配 `P*<u>V` 连 `P-3.00V` 这种也认）：
+
+```jsonc
+"locate": { "strategy": "name_pattern", "stem_regex": "P ?(?<u>[0-9.]+)V", "extensions": ["txt"] }
+```
+
+### 示例 8：片名和编号都在文件名里，每个器件一个光谱文件（名字规则 + 正则定位光谱）
+
+另一类常见的数据组织：片子一个目录，每个器件点一个性能文件，文件名是 `片名-R编号-日期-时间`；每个器件另有一个光谱文件，多一个 `-power` 后缀，各电压的光谱已汇总在里面。通配写不出"不以 `-power` 结尾"，片名、编号也只能靠规则取。
+
+性能文件 `A3\A3-R3-261217-171034.csv`（片段，共 16 列）：
+
+```csv
+Index,Time,Source Mode,Setpoint,Unit,Voltage(V),Current(mA),Current Density(mA/cm2),Radiant Flux(uW),Peak Intensity(counts),Peak Wavelength(nm),Luminance(cd/m2),Radiance(W/(sr.m2)),EQE(%),CE(cd/A),"Chromaticity(x,y)"
+1,2026-12-17 17:10:01.054,Voltage,0.000,V,0.000000,0.000000,-0.000002274,0.000,1,0.000,0.000,0.000,0.000,0.000,"0.000, 0.000"
+31,2026-12-17 17:10:10.804,Voltage,3.000,V,3.000000,0.000010,0.000146000,0.010,1,520.000,5.100,0.000,0.200,2.400,"0.206, 0.393"
+61,2026-12-17 17:10:20.804,Voltage,6.000,V,6.000000,0.010000,0.146000000,10.000,1,520.000,1177.398,2.434,1.016,2.434,"0.206, 0.393"
+```
+
+光谱文件 `A3\A3-R3-261217-171034-power.csv`（片段：首行是各电压点的表头，之后每行"波长,各电压点的强度"）：
+
+```text
+,0.00,3.00,6.00
+380.028415932595,0.000,0.051,0.672
+381.650599546444,0.000,0.053,0.681
+383.390579363725,0.000,0.055,0.690
+```
+
+打开片子目录的上一级时的配置：
+
+```json
+{
+  "name": "rpoint-power",
+  "files": { "include": ["*.csv"], "name": "(?<chip>[A-Za-z]+[0-9]+)-R(?<site>[0-9]+)-[0-9]{6}-[0-9]{6}", "depth": 1 },
+  "reader": { "kind": "text", "delimiter": ",", "encoding": "auto" },
+  "match": { "grid_width": 16, "header_text": ["Voltage", "EQE"] },
+  "chip_name": { "source": "file_rule" },
+  "device_kind": "visible",
+  "performance": {
+    "layout": { "type": "whole_grid" },
+    "header": { "offset": 0, "size": 1 },
+    "fields": { "locator": "by_index", "u": 5, "j": 7, "luminance": 11, "eqe": 13 },
+    "transforms": ["clamp_nonneg", "eqe_gated_by_luminance"],
+    "device_name": { "source": "constant", "template": "R{site}@{chip}" },
+    "site_number": { "from": "file_rule" }
+  },
+  "spectra": {
+    "container": { "kind": "external_file", "reader": { "kind": "text", "delimiter": ",", "encoding": "auto" } },
+    "locate": { "strategy": "name_pattern", "stem_regex": "{stem}-power", "extensions": ["csv"] },
+    "axis": "rows_wavelength",
+    "device_split": { "type": "single" },
+    "coordinate": { "axis_column": 0, "skip_fields": 1, "data_start_row": 1 }
+  },
+  "device_slots": { "count": 8, "mapping": "site_minus_1", "tags": "numbers" },
+  "empty_filter": "absent_by_layout"
+}
+```
+
+结果：同一个片子目录里的文件合成一片，片名 `A3`；器件按编号入座，`R3` 在 2 号槽、名字是 `R3@A3`，缺的点槽位为空；`R3` 的光谱取自 `A3-R3-261217-171034-power.csv`，三行对应 0、3、6 V 三个电压点；0 V 那一行的负电流密度被 `clamp_nonneg` 截成 0。`-power`、`-sd` 文件对不上 `files.name`，不是数据文件（所以 `include` 可以放心写 `*.csv`）；没有光谱文件的器件提示"… 光谱文件缺失"，性能数据照常读。片名是 3 个字符、编号是两位数（`B11-R10`）都不用改配置；编号超出槽位数的器件跳过并提示。单独打开一个性能文件时读出它那一片和它自己的光谱。
+
 ## 做不到的事
 
 现阶段配置表达不了、遇到了要**如实告诉用户、不硬凑配置**的：
@@ -731,7 +838,8 @@ CIEx:0.3	CIEy:0.3	CCT:3000	CRI:60		EQE: 2.5
 - **按正则分节 / 分隔**：器件块之间只认"首格为空"的行（以及重复的表头行）。
 - **每个器件一个 sheet、光谱又在同文件的其他 sheet**：`per_grid` 布局不能配 `same_file_grids`。
 - **光谱文件是电子表格**：独立的光谱文件只支持文本。
-- **逐点光谱的别的形态**：每个电压一个文件（`external_per_point`）只支持一个文件一个器件、电压写在文件名里。一个文件里装着多个器件的同电压光谱（文件名里要带器件名），或者电压只写在文件内容里，都读不了——遇到时如实告诉用户：性能数据可以适配，光谱暂时读不了。
+- **逐点光谱的别的形态**：每个电压一个文件（`external_per_point`）只支持一个文件一个器件、电压写在文件名里（通配或正则都行）。一个文件里装着多个器件的同电压光谱（文件名里要带器件名），或者电压只写在文件内容里，都读不了——遇到时如实告诉用户：性能数据可以适配，光谱暂时读不了。
+- **一个性能文件里多个器件、每个器件各一个光谱文件**（性能文件的主干是片名，光谱文件名里带着器件编号，如 `A1-power-R3.csv`、`A1-power-R4.csv`）：`locate` 匹配到多个文件时只取排序后的第一个，没法按编号把文件配给各个器件，其余器件拿不到光谱。遇到时如实告诉用户：性能数据可以适配，光谱暂时读不了。
 - **移动或改名用户的原始数据**：不要替用户做。目录组织和片名对不上时（例如每个器件一个子目录、片名却只能取自文件名），先说明几种写法，由用户决定要不要调整目录。
 - **多行合并的表头**：按表头文字找字段只看一行（紧挨块上方的行，或最后一个表头行）。
 - **合并单元格**：只有左上角那一格有值。

@@ -11,7 +11,7 @@ mod common;
 use std::fs;
 
 use common::*;
-use ledata_core::{parse_dir_with, parse_file_with, FormatConfig};
+use ledata_core::{parse_dir_with, parse_file_with, CoreError, FormatConfig};
 
 const SKILL: &str = include_str!("../../../.agents/skills/ledata-format-adapt/SKILL.md");
 const STATUS: &str = include_str!("../src/status.rs");
@@ -254,14 +254,21 @@ fn starter_examples_read_what_the_document_says() {
     fs::remove_dir_all(&work).ok();
 }
 
-/// 示例 7 按文档里描述的样例实测：每个器件一个目录、光谱每个电压一个文件、电流密度换算
+/// 示例 7 按文档里描述的样例实测：每个器件一个目录、光谱每个电压一个文件、电流密度换算。
+/// 光谱定位的两种写法（通配 `<u>`、正则 `(?<u>…)`）读出的结果相同
 #[test]
 fn per_point_example_reads_what_the_document_says() {
     let work = unique_temp_dir("skill_example_per_point");
     let blocks = example(7);
-    let config = FormatConfig::parse(&blocks.iter().find(|(lang, _)| lang == "json").unwrap().1).unwrap();
+    let json = blocks.iter().find(|(lang, _)| lang == "json").unwrap().1.clone();
+    let glob = FormatConfig::parse(&json).unwrap();
     // 文件范围是窄的：光谱文件（也是 txt）不归这份配置
-    assert!(config.files.matches("PEQE.txt") && !config.files.matches("P 1.00V.txt"), "示例 7 的 files.include 太宽");
+    assert!(glob.files.matches("PEQE.txt") && !glob.files.matches("P 1.00V.txt"), "示例 7 的 files.include 太宽");
+    // 正则写法就是文档里示例 7 给的那一行
+    let regex_form = r#""stem_regex": "P ?(?<u>[0-9.]+)V""#;
+    let fragment = blocks.iter().find(|(lang, _)| lang == "jsonc").unwrap().1.clone();
+    assert!(fragment.contains(regex_form), "{fragment}");
+    let regex = FormatConfig::parse(&json.replace(r#""stem_glob": "P*<u>V""#, regex_form)).unwrap();
     let performance = blocks.iter().find(|(lang, _)| lang == "tsv").unwrap().1.clone();
     let spectrum = blocks.iter().find(|(lang, _)| lang == "txt").unwrap().1.clone();
     let wafer = work.join("Wafer-1");
@@ -275,24 +282,90 @@ fn per_point_example_reads_what_the_document_says() {
     let header = spectrum.lines().next().unwrap();
     fs::write(wafer.join("D1").join("P 2.00V.txt"), format!("{header}\n380\t0.2\n381\t0.24\n")).unwrap();
 
-    let outcome = parse_dir_with(&wafer, std::slice::from_ref(&config)).unwrap();
-    assert_eq!(outcome.chips.len(), 1);
-    let chip = &outcome.chips[0];
-    assert_eq!(chip.name, "Wafer-1");
-    let devices = chip.devices.iter().flatten().collect::<Vec<_>>();
-    assert_eq!(devices.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["D1@Wafer-1", "D2@Wafer-1"]);
-    // 光谱的行与电压点一一对应；没有文件的 0 V 那一行留 0；电流密度从 A/cm² 换算成了 mA/cm²
-    let first = devices[0];
-    assert_eq!(first.u, [0.0, 1.0, 2.0]);
-    assert_eq!(first.j, [0.0, 1.0, 2.0]);
-    assert_eq!(first.max_j, 2.0);
-    assert_eq!(first.wavelength, [380.0, 381.0]);
-    assert_eq!(first.spectra, [[0.0, 0.0], [0.1, 0.12], [0.2, 0.24]]);
-    assert!(devices[1].wavelength.is_empty());
-    // 合成一片的两个文件各有各的提示；读过的光谱文件没有再被当成主数据文件
-    assert_eq!(outcome.warnings, ["PEQE 有 1 个电压点没有光谱文件：0 V；PEQE 光谱文件缺失"]);
-    assert!(outcome.errors.is_empty());
-    assert_eq!((outcome.matched[0].merged, outcome.matched[0].stem.as_str()), (2, "Wafer-1"));
+    for config in [&glob, &regex] {
+        let outcome = parse_dir_with(&wafer, std::slice::from_ref(config)).unwrap();
+        assert_eq!(outcome.chips.len(), 1);
+        let chip = &outcome.chips[0];
+        assert_eq!(chip.name, "Wafer-1");
+        let devices = chip.devices.iter().flatten().collect::<Vec<_>>();
+        assert_eq!(devices.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["D1@Wafer-1", "D2@Wafer-1"]);
+        // 光谱的行与电压点一一对应；没有文件的 0 V 那一行留 0；电流密度从 A/cm² 换算成了 mA/cm²
+        let first = devices[0];
+        assert_eq!(first.u, [0.0, 1.0, 2.0]);
+        assert_eq!(first.j, [0.0, 1.0, 2.0]);
+        assert_eq!(first.max_j, 2.0);
+        assert_eq!(first.wavelength, [380.0, 381.0]);
+        assert_eq!(first.spectra, [[0.0, 0.0], [0.1, 0.12], [0.2, 0.24]]);
+        assert!(devices[1].wavelength.is_empty());
+        // 合成一片的两个文件各有各的提示；读过的光谱文件没有再被当成主数据文件
+        assert_eq!(outcome.warnings, ["PEQE 有 1 个电压点没有光谱文件：0 V；PEQE 光谱文件缺失"]);
+        assert!(outcome.errors.is_empty());
+        assert_eq!((outcome.matched[0].merged, outcome.matched[0].stem.as_str()), (2, "Wafer-1"));
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// 示例 8 按文档里描述的样例实测：片名、编号取自文件名规则，器件按编号入座，光谱文件用正则定位；
+/// 带后缀的附属文件不是数据文件；片名 3 个字符、编号两位数不用改配置；编号超出槽位数的跳过并提示
+#[test]
+fn name_rule_example_reads_what_the_document_says() {
+    let work = unique_temp_dir("skill_example_name_rule");
+    let blocks = example(8);
+    let config = FormatConfig::parse(&blocks.iter().find(|(lang, _)| lang == "json").unwrap().1).unwrap();
+    let performance = blocks.iter().find(|(lang, _)| lang == "csv").unwrap().1.clone();
+    let power = blocks.iter().find(|(lang, _)| lang == "text").unwrap().1.clone();
+    let root = work.join("新设备");
+    // A3 片：R3 有性能与光谱（-sd 是另一种光谱，另有 png）；R4 只有性能
+    let a3 = root.join("A3");
+    fs::create_dir_all(&a3).unwrap();
+    fs::write(a3.join("A3-R3-261217-171034.csv"), &performance).unwrap();
+    fs::write(a3.join("A3-R3-261217-171034-power.csv"), &power).unwrap();
+    fs::write(a3.join("A3-R3-261217-171034-sd.csv"), &power).unwrap();
+    fs::write(a3.join("A3-R3-261217-171034.png"), "not a spreadsheet").unwrap();
+    fs::write(a3.join("A3-R4-261217-171110.csv"), &performance).unwrap();
+    // B11 片：片名 3 个字符；R10 的编号超出 8 个槽位
+    let b11 = root.join("B11");
+    fs::create_dir_all(&b11).unwrap();
+    for (site, time) in [("2", "090000"), ("10", "093000")] {
+        fs::write(b11.join(format!("B11-R{site}-261218-{time}.csv")), &performance).unwrap();
+        fs::write(b11.join(format!("B11-R{site}-261218-{time}-power.csv")), &power).unwrap();
+    }
+
+    // 一片里有器件的槽位：(槽位号, 器件名)
+    let seated = |chip: &ledata_core::Chip| -> Vec<(usize, String)> {
+        chip.devices.iter().enumerate().filter_map(|(slot, device)| device.as_ref().map(|device| (slot, device.name.clone()))).collect()
+    };
+    let outcome = parse_dir_with(&root, std::slice::from_ref(&config)).unwrap();
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let mut warnings = outcome.warnings.clone();
+    warnings.sort();
+    assert_eq!(warnings, ["A3-R4-261217-171110 光谱文件缺失", "B11 配置槽位数不足，多余数据已跳过（1 个器件）"]);
+    let mut chips: Vec<&ledata_core::Chip> = outcome.chips.iter().collect();
+    chips.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(chips.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["A3", "B11"]);
+    for chip in &chips {
+        assert_eq!(chip.devices.len(), 8);
+    }
+    assert_eq!(seated(chips[0]), [(2, "R3@A3".to_string()), (3, "R4@A3".to_string())]);
+    assert_eq!(seated(chips[1]), [(1, "R2@B11".to_string())]);
+    let (r3, r4) = (chips[0].devices[2].as_ref().unwrap(), chips[0].devices[3].as_ref().unwrap());
+    // 三个电压点；0 V 的负电流密度被截成 0；光谱取自 -power 文件，行与电压点一一对应
+    assert_eq!(r3.u, [0.0, 3.0, 6.0]);
+    assert_eq!(r3.j, [0.0, 0.000146, 0.146]);
+    assert_eq!(r3.luminance, [0.0, 5.1, 1177.398]);
+    assert_eq!(r3.eqe, [0.0, 0.2, 1.016]);
+    assert_eq!(r3.wavelength, [380.028415932595, 381.650599546444, 383.390579363725]);
+    assert_eq!(r3.spectra, [[0.0, 0.0, 0.0], [0.051, 0.053, 0.055], [0.672, 0.681, 0.69]]);
+    assert!(r4.wavelength.is_empty());
+
+    // 单独打开一个性能文件：读出它那一片和它自己的光谱；带后缀的文件说明是名字规则不收
+    let single = parse_file_with(&a3.join("A3-R3-261217-171034.csv"), std::slice::from_ref(&config)).unwrap();
+    assert_eq!((single.chip.name.as_str(), single.warning.as_deref()), ("A3", None));
+    assert_eq!(seated(&single.chip).len(), 1);
+    assert_eq!(single.chip.devices[2].as_ref().unwrap().spectra, r3.spectra);
+    let error = parse_file_with(&a3.join("A3-R3-261217-171034-power.csv"), std::slice::from_ref(&config)).unwrap_err();
+    let CoreError::UnsupportedFormat { attempts, .. } = &error else { panic!("{error}") };
+    assert!(attempts[0].to_string().contains(r#"文件名主干 "A3-R3-261217-171034-power" 不符合 files.name 的规则"#), "{error}");
     fs::remove_dir_all(&work).ok();
 }
 
@@ -336,14 +409,15 @@ fn first_column_codes(skill: &str, label: &str) -> Vec<String> {
 }
 
 /// "配置规范"里 `site_number` 表格的每一种写法，原样放进配置都必须合法
-/// （曾经把 `{ "from": "none" }` 错写成 `"none"`，照着写会校验失败）
+/// （曾经把 `{ "from": "none" }` 错写成 `"none"`，照着写会校验失败）。
+/// 配置里带上两条名字规则，取自规则的两种写法才有所依据
 #[test]
 fn documented_site_number_forms_are_valid() {
     let forms = first_column_codes(SKILL, "**`site_number`**");
-    assert_eq!(forms.len(), 4, "{forms:?}");
+    assert_eq!(forms.len(), 6, "{forms:?}");
     for form in &forms {
         let text = format!(
-            r#"{{ "name": "t", "files": {{ "include": ["*.csv"] }}, "reader": {{ "kind": "text", "delimiter": "," }}, "match": {{ "grid_width": 4 }}, "performance": {{ "layout": {{ "type": "whole_grid" }}, "fields": {{ "u": 0, "j": 1, "luminance": 2, "eqe": 3 }}, "device_name": {{ "source": "constant", "template": "{{tag}}" }}, "site_number": {form} }} }}"#
+            r#"{{ "name": "t", "files": {{ "include": ["*.csv"], "name": "(?<chip>[A-Za-z]+[0-9]+)-R(?<site>[0-9]+)", "dir_name": "(?<chip>[A-Za-z]+[0-9]+)-W(?<site>[0-9]+)" }}, "reader": {{ "kind": "text", "delimiter": "," }}, "match": {{ "grid_width": 4 }}, "performance": {{ "layout": {{ "type": "whole_grid" }}, "fields": {{ "u": 0, "j": 1, "luminance": 2, "eqe": 3 }}, "device_name": {{ "source": "constant", "template": "{{tag}}" }}, "site_number": {form} }} }}"#
         );
         FormatConfig::parse(&text).unwrap_or_else(|error| panic!("`site_number` 表格里的写法 {form} 放进配置不合法：{error}"));
     }
