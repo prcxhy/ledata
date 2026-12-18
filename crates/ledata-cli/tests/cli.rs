@@ -62,8 +62,83 @@ fn write_new_format_fixture(dir: &Path, chip: &str) -> PathBuf {
     path
 }
 
+/// 只用内置配置：不去读开发机上配置目录里的用户配置
 fn cmd() -> Command {
-    Command::cargo_bin("ledata-cli").unwrap()
+    let mut command = Command::cargo_bin("ledata-cli").unwrap();
+    command.env("LEDATA_CONFIG_DIR", unique_temp_dir("no_user_configs"));
+    command
+}
+
+/// 配置目录指向指定目录
+fn cmd_with(configs: &Path) -> Command {
+    let mut command = Command::cargo_bin("ledata-cli").unwrap();
+    command.env("LEDATA_CONFIG_DIR", configs);
+    command
+}
+
+/// 一份用户配置：每器件一块（空行分隔）、按列号取字段、名字去掉前缀 "D" 后是编号、4 个槽位。
+/// 器件名模板与内置配置不同，结果一眼能分清是哪份配置读的
+const DEMO: &str = r#"
+{
+  "name": "demo",
+  "files": { "include": ["*.xlsx"] },
+  "reader": { "kind": "spreadsheet" },
+  "match": { "header_text": "EQE" },
+  "chip_name": { "source": "file_stem" },
+  "performance": {
+    "layout": { "type": "row_bands", "separator": { "type": "blank_line" } },
+    "header": { "offset": 0, "size": 1 },
+    "fields": { "locator": "by_index", "u": 1, "j": 3, "luminance": 5, "eqe": 6 },
+    "device_name": { "source": "block_first_cell", "strip_prefix": "D", "template": "T{text}@{chip}" },
+    "site_number": { "from": "rest_number" }
+  },
+  "device_slots": { "count": 4, "mapping": "site_minus_1", "tags": "letters" }
+}
+"#;
+
+/// DEMO 配置能读的表：表头 + 器件块（块之间空一行），每块 2 个电压点
+fn write_demo_fixture(dir: &Path, stem: &str, devices: &[&str]) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("{stem}.xlsx"));
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    for (col, text) in ["Device", "V", "I", "J", "P", "L", "EQE"].iter().enumerate() {
+        ws.write(0, col as u16, *text).unwrap();
+    }
+    let mut row = 1;
+    for (index, name) in devices.iter().enumerate() {
+        if index > 0 {
+            row += 1;
+        }
+        for i in 0..2u32 {
+            ws.write(row, 0, *name).unwrap();
+            ws.write(row, 1, i as f64).unwrap();
+            ws.write(row, 3, 0.1).unwrap();
+            ws.write(row, 5, 10.0).unwrap();
+            ws.write(row, 6, 5.0).unwrap();
+            row += 1;
+        }
+    }
+    wb.save(&path).unwrap();
+    path
+}
+
+fn stdout_json(output: &assert_cmd::assert::Assert) -> serde_json::Value {
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+fn stderr_text(output: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&output.get_output().stderr).into_owned()
+}
+
+/// `--list-formats` 的清单里以 name 开头的那一行，按空白切开
+fn listed(text: &str, name: &str) -> Vec<String> {
+    text.lines()
+        .find(|line| line.trim_start().starts_with(name))
+        .unwrap_or_else(|| panic!("{name} 不在清单里：\n{text}"))
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
 }
 
 #[test]
@@ -200,5 +275,203 @@ fn site_filter_and_csv_outputs() {
         .failure()
         .code(2);
 
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `--config-dir` 打印配置目录；`--list-formats` 列出可用配置与有错的配置（有错 → 退出码 1）
+#[test]
+fn config_dir_and_list_formats() {
+    let work = unique_temp_dir("list");
+    let configs = work.join("configs");
+
+    // 目录还不存在：只有内置配置，不算错
+    let output = cmd_with(&configs).arg("--config-dir").assert().success();
+    assert_eq!(String::from_utf8(output.get_output().stdout.clone()).unwrap().trim(), configs.display().to_string());
+
+    let output = cmd_with(&configs).arg("--list-formats").assert().success().code(0);
+    let text = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+    assert!(text.contains(&format!("配置目录：{}（还不存在", configs.display())), "{text}");
+    assert!(text.contains("可用配置（按尝试顺序"));
+    for name in ["xpqy-columnbands", "xpqy-rowblocks"] {
+        assert_eq!(listed(&text, name), [name, "priority", "0", "内置", "xlsx", "xls", "xlsm", "xlsb", "ods"]);
+    }
+    assert_eq!(listed(&text, "text-tsv"), ["text-tsv", "priority", "0", "内置", "txt", "tsv"]);
+    assert!(!text.contains("有错的配置"));
+
+    // 装了一份用户配置和一份坏配置：用户配置排在内置之后并注明来自哪个文件，坏配置列出原因
+    fs::create_dir(&configs).unwrap();
+    fs::write(configs.join("demo.json"), DEMO).unwrap();
+    fs::write(configs.join("broken.json"), "{ 这不是 JSON").unwrap();
+
+    let output = cmd_with(&configs).arg("--list-formats").assert().failure().code(1);
+    let text = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+    assert!(text.contains(&format!("配置目录：{}\n", configs.display())), "{text}");
+    assert_eq!(listed(&text, "demo"), ["demo", "priority", "0", "demo.json", "xlsx"]);
+    let position = |name: &str| text.lines().position(|line| line.trim_start().starts_with(name)).unwrap();
+    assert!(position("text-tsv") < position("demo"), "内置配置在前");
+    assert!(text.contains("有错的配置（已忽略）："));
+    assert!(text.contains("配置文件 broken.json 有错，已忽略：配置 JSON 无法解析"));
+    fs::remove_dir_all(&work).ok();
+}
+
+/// 配置目录里的用户配置默认就能用（`formats` 指明是哪份配置读的）；`--format` 只用点名的那份
+#[test]
+fn user_config_is_used_by_default_and_by_name() {
+    let work = unique_temp_dir("select");
+    let configs = work.join("configs");
+    fs::create_dir(&configs).unwrap();
+    fs::write(configs.join("demo.json"), DEMO).unwrap();
+    let path = write_demo_fixture(&work.join("data"), "sample", &["D1", "D2"]);
+    let device_names = |v: &serde_json::Value| -> Vec<String> {
+        v["chips"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|device| device["name"].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+
+    let output = cmd_with(&configs).arg(&path).assert().success();
+    let v = stdout_json(&output);
+    assert_eq!(v["formats"], serde_json::json!(["demo"]));
+    assert_eq!(device_names(&v), ["T1@sample", "T2@sample"]);
+
+    // 用读不了它的配置：只有这一份被尝试，报不支持
+    let output = cmd_with(&configs).arg(&path).args(["--format", "demo"]).assert().success();
+    assert_eq!(stdout_json(&output)["formats"], serde_json::json!(["demo"]));
+    cmd_with(&configs)
+        .arg(&path)
+        .args(["--format", "text-tsv"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicates::str::contains("sample 表格的格式不受支持"));
+
+    // 点名一份不存在的配置 → 2，并列出可用的
+    cmd_with(&configs)
+        .arg(&path)
+        .args(["--format", "nope"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicates::str::contains("没有名为 \"nope\" 的配置"))
+        .stderr(predicates::str::contains("xpqy-columnbands、xpqy-rowblocks、text-tsv、demo"));
+    fs::remove_dir_all(&work).ok();
+}
+
+/// `--config`：不带数据路径时只校验；没装进配置目录的配置文件也能直接拿来解析
+#[test]
+fn config_file_can_be_checked_and_used_before_install() {
+    let work = unique_temp_dir("config_file");
+    // 配置目录不存在：这份配置文件没安装
+    let configs = work.join("configs");
+    let file = work.join("demo.json");
+    fs::write(&file, DEMO).unwrap();
+    let path = write_demo_fixture(&work.join("data"), "sample", &["D1"]);
+
+    let output = cmd_with(&configs).arg("--config").arg(&file).assert().success();
+    assert_eq!(String::from_utf8(output.get_output().stdout.clone()).unwrap().trim(), "配置 \"demo\" 校验通过（能打开的文件：*.xlsx）");
+
+    // 文件范围是固定文件名时，提示里照写 include 的写法（不是留空）
+    let fixed = work.join("fixed.json");
+    fs::write(&fixed, DEMO.replace("\"demo\"", "\"fixed\"").replace("\"*.xlsx\"", "\"PEQE.txt\"")).unwrap();
+    let output = cmd_with(&configs).arg("--config").arg(&fixed).assert().success();
+    assert_eq!(String::from_utf8(output.get_output().stdout.clone()).unwrap().trim(), "配置 \"fixed\" 校验通过（能打开的文件：PEQE.txt）");
+
+    let output = cmd_with(&configs).arg("--config").arg(&file).arg(&path).assert().success();
+    assert_eq!(stdout_json(&output)["formats"], serde_json::json!(["demo"]));
+    // 不指定的话读不了：没装进配置目录的配置不参与
+    cmd_with(&configs).arg(&path).assert().failure().code(1);
+
+    // 有问题的配置文件 → 2
+    let bad = work.join("bad.json");
+    fs::write(&bad, "{ 这不是 JSON").unwrap();
+    cmd_with(&configs)
+        .arg("--config")
+        .arg(&bad)
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicates::str::contains("配置文件 "))
+        .stderr(predicates::str::contains("不合法"));
+    cmd_with(&configs)
+        .arg("--config")
+        .arg(work.join("missing.json"))
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicates::str::contains("配置文件不存在"));
+
+    // 与 --format 互斥
+    cmd_with(&configs)
+        .arg("--config")
+        .arg(&file)
+        .args(["--format", "demo"])
+        .arg(&path)
+        .assert()
+        .failure()
+        .code(2);
+    fs::remove_dir_all(&work).ok();
+}
+
+/// 配置目录里有坏配置：提示一次（stderr），其余配置照常工作；`--format` / `--config` 不经配置目录，不提示
+#[test]
+fn broken_config_is_reported_once_and_the_rest_still_work() {
+    let work = unique_temp_dir("broken");
+    let configs = work.join("configs");
+    fs::create_dir(&configs).unwrap();
+    fs::write(configs.join("demo.json"), DEMO).unwrap();
+    fs::write(configs.join("broken.json"), "{ 这不是 JSON").unwrap();
+    let dir = work.join("data");
+    write_demo_fixture(&dir, "a", &["D1"]);
+    write_demo_fixture(&dir, "b", &["D2"]);
+
+    let output = cmd_with(&configs).arg(&dir).assert().success();
+    assert_eq!(stderr_text(&output).matches("配置文件 broken.json 有错").count(), 1);
+    assert_eq!(stdout_json(&output)["formats"], serde_json::json!(["demo", "demo"]));
+
+    let output = cmd_with(&configs).arg(&dir).args(["--format", "demo"]).assert().success();
+    assert!(output.get_output().stderr.is_empty());
+    let output = cmd_with(&configs).arg(&dir).arg("--config").arg(configs.join("demo.json")).assert().success();
+    assert!(output.get_output().stderr.is_empty());
+    fs::remove_dir_all(&work).ok();
+}
+
+/// `--debug`（stderr）：读出来时报哪份配置读的、其余配置各停在哪一步；读不出来时每份配置各停在哪一步
+#[test]
+fn debug_reports_the_stop_of_every_config() {
+    let dir = unique_temp_dir("debug");
+    let path = write_new_format_fixture(&dir, "c3");
+
+    // 不带 --debug：stderr 干净
+    let output = cmd().arg(&path).assert().success();
+    assert!(output.get_output().stderr.is_empty());
+
+    let output = cmd().arg(&path).arg("--debug").assert().success();
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("[debug] 20260101 000000,Data,c3 由 xpqy-rowblocks 读出"), "{stderr}");
+    assert!(stderr.contains("[debug] \txpqy-columnbands：停在「"), "{stderr}");
+
+    // 读不出来的文件：每份适用的配置各一行，随后是原有的报错
+    let junk = dir.join("junk.xlsx");
+    fs::write(&junk, "这不是表格").unwrap();
+    let output = cmd().arg(&junk).arg("--debug").assert().failure().code(1);
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("[debug] junk：xpqy-columnbands：停在「读取」："), "{stderr}");
+    assert!(stderr.contains("[debug] junk：xpqy-rowblocks：停在「读取」："), "{stderr}");
+    assert!(stderr.contains("junk 表格的格式不受支持"), "{stderr}");
+
+    // 文件名不在任何配置的候选里
+    let other = dir.join("notes.pdf");
+    fs::write(&other, "x").unwrap();
+    let output = cmd().arg(&other).arg("--debug").assert().failure().code(1);
+    assert!(stderr_text(&output).contains("[debug] notes：文件名不在任何配置的候选里"));
+
+    // 目录：读出来的（文件名主干在前，片名不同时一并报）和失败的（按文件名）都报
+    let output = cmd().arg(&dir).arg("--debug").assert().success();
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("[debug] 20260101 000000,Data,c3 由 xpqy-rowblocks 读出（芯片 c3）"), "{stderr}");
+    assert!(stderr.contains("[debug] junk：xpqy-columnbands：停在「读取」："), "{stderr}");
     fs::remove_dir_all(&dir).ok();
 }

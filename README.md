@@ -7,7 +7,7 @@
 <h3 align="center">基于<a href="https://github.com/tauri-apps/tauri">Tauri</a>开发的LED器件测试数据可视化浏览器
 </h3>
 
-⚠️开发者能力有限，仅针对性适配犀谱光电XPQY-EQE(LED测试设备)的下列测试控制客户端保存的LED器件性能数据文件⚠️
+⚠️内置支持犀谱光电XPQY-EQE(LED测试设备)的下列测试控制客户端保存的LED器件性能数据文件；其他测试设备导出的格式可通过 Agent 适配⚠️
 - LED Mesurement System V3.3.3
 - XP-EQE1.1 (包是上面那个工程师离职了才有的重做的这个)
 
@@ -30,12 +30,16 @@
 - 数据导出
   - 复制器件**性能数据、光谱数据**到剪贴板：采用制表符分隔，**可直接粘贴**到 Origin 或 Excel
   - 图片一键导出 (⚠️仅供预览，勿代替正式科研绘图)
+- 格式适配
+  - 其他测试设备导出的数据文件：点工具栏**"格式适配"**复制提示词交给 Agent，由 Agent 分析样例、写一份格式配置并装进配置目录，之后 App 直接读取，无需更新软件
+  - 配置目录: `%APPDATA%\com.ledata.app\configs\`
 
 ## Python / CLI 接口
 与 GUI 使用**同一份 Rust 解析核心**（口径完全一致），供自动化脚本与 Agent 调用：
 - 安装包内含 `py-interface\`（`ledata_py` 扩展）与 `cli\ledata-cli.exe`，使用方法见安装目录下对应 README；
 - 开发者文档：[docs/ledata_py.md](./docs/ledata_py.md)；
-- 摘要输出面向 Agent（默认不含原始数组），光谱支持按电压匹配提取（器件/玻片/目录粒度）。
+- 摘要输出面向 Agent（默认不含原始数组），光谱支持按电压匹配提取（器件/玻片/目录粒度）；
+- 安装包内含面向 Agent 的两个技能：数据接口（`ledata-python-interface`）与格式适配（`ledata-format-adapt`），点工具栏的 **"Agent 接入"** / **"格式适配"** 按钮复制安装提示词。
 
 ## 桌面App使用提示
 - 器件点数据展示筛选

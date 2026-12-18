@@ -14,11 +14,14 @@ create_exception!(ledata_py, UnsupportedFormatError, LeDataError, "表格的格�
 create_exception!(ledata_py, EmptyDirError, LeDataError, "目录为空");
 create_exception!(ledata_py, NoSupportedDataError, LeDataError, "目录下没有支持格式的数据表格");
 create_exception!(ledata_py, InvalidPathError, LeDataError, "路径无效");
+create_exception!(ledata_py, InvalidConfigError, LeDataError, "配置文件不存在或不合法");
 
 fn map_err(err: core::CoreError) -> PyErr {
     let msg = err.to_string();
     match err {
         core::CoreError::UnsupportedFormat { .. } => UnsupportedFormatError::new_err(msg),
+        // 数据本身有问题（如器件编号重复）：与"格式不受支持"是同一类失败，文案的括号里说明原因
+        core::CoreError::InvalidData { .. } => UnsupportedFormatError::new_err(msg),
         core::CoreError::EmptyDir => EmptyDirError::new_err(msg),
         core::CoreError::NoSupportedData => NoSupportedDataError::new_err(msg),
     }
@@ -207,6 +210,12 @@ fn device_to_dict<'py>(
 #[pyclass(name = "Chip", module = "ledata_py")]
 struct ChipPy {
     inner: core::Chip,
+    /// 读出这片子的配置名
+    format: String,
+}
+
+fn chip_py(chip: core::Chip, format: String) -> ChipPy {
+    ChipPy { inner: chip, format }
 }
 
 fn summary_to_dict<'py>(py: Python<'py>, s: &core::ChipSummary) -> PyResult<Bound<'py, PyDict>> {
@@ -255,7 +264,12 @@ impl ChipPy {
     fn name(&self) -> String {
         self.inner.name.clone()
     }
-    /// 8 槽位，空位为 None（对应 GUI 玻片 A-H）
+    /// 读出这片子的配置名（内置配置或配置目录里用户配置的名字）
+    #[getter]
+    fn format(&self) -> String {
+        self.format.clone()
+    }
+    /// 槽位数随格式配置（内置格式为 8），空位为 None（GUI 玻片按槽位顺序排列）
     #[getter]
     fn devices(&self) -> Vec<Option<DeviceDataPy>> {
         self.inner
@@ -288,7 +302,7 @@ impl ChipPy {
 /// 目录批量解析结果
 #[pyclass(name = "DirResult", module = "ledata_py")]
 struct DirResultPy {
-    chips: Vec<core::Chip>,
+    chips: Vec<ChipPy>,
     warnings: Vec<String>,
     errors: Vec<String>,
 }
@@ -297,7 +311,7 @@ struct DirResultPy {
 impl DirResultPy {
     #[getter]
     fn chips(&self) -> Vec<ChipPy> {
-        self.chips.iter().map(|c| ChipPy { inner: c.clone() }).collect()
+        self.chips.iter().map(|c| chip_py(c.inner.clone(), c.format.clone())).collect()
     }
     #[getter]
     fn warnings(&self) -> Vec<String> {
@@ -309,26 +323,77 @@ impl DirResultPy {
     }
 }
 
-/// 解析单个 xlsx（先旧格式后新格式自动回退）；返回 (Chip, warning)
-#[pyfunction]
-fn parse_file(py: Python<'_>, path: String) -> PyResult<(ChipPy, Option<String>)> {
-    validate_file_path(&path)?;
-    let (chip, warning) = py
-        .detach(|| core::parse_file(std::path::Path::new(&path)))
-        .map_err(map_err)?;
-    Ok((ChipPy { inner: chip }, warning))
+/// 这次解析用哪些配置：`config` 给了就只用这一份配置文件（不必已装进配置目录）；
+/// 没给就用当前可用的全部配置（内置 + 配置目录）
+fn configs_for(config: Option<&str>) -> PyResult<Vec<core::FormatConfig>> {
+    let Some(file) = config else {
+        return Ok(core::load().configs);
+    };
+    if !std::path::Path::new(file).exists() {
+        return Err(InvalidConfigError::new_err(format!("配置文件不存在: {file}")));
+    }
+    core::read_config(std::path::Path::new(file))
+        .map(|config| vec![config])
+        .map_err(|reason| InvalidConfigError::new_err(format!("配置文件 {file} 不合法：{reason}")))
 }
 
-/// 解析目录下全部 xlsx（并行）；chips 为空时抛 NoSupportedDataError
+/// 解析单个数据文件（内置支持电子表格 xlsx / xls / xlsm / xlsb / ods 与文本 txt / tsv，配置目录里适配的其他格式），
+/// 在可用的配置里自动识别；config 给定时只用这一份配置文件（不必已装进配置目录）。
+/// 返回 (Chip, warning)
 #[pyfunction]
-fn parse_dir(py: Python<'_>, path: String) -> PyResult<DirResultPy> {
+#[pyo3(signature = (path, config=None))]
+fn parse_file(py: Python<'_>, path: String, config: Option<String>) -> PyResult<(ChipPy, Option<String>)> {
+    validate_file_path(&path)?;
+    let configs = configs_for(config.as_deref())?;
+    let outcome = py
+        .detach(|| core::parse_file_with(std::path::Path::new(&path), &configs))
+        .map_err(map_err)?;
+    Ok((chip_py(outcome.chip, outcome.matched.config), outcome.warning))
+}
+
+/// 解析目录下全部受支持的数据文件（并行）；chips 为空时抛 NoSupportedDataError。
+/// config 给定时只用这一份配置文件（不必已装进配置目录）
+#[pyfunction]
+#[pyo3(signature = (path, config=None))]
+fn parse_dir(py: Python<'_>, path: String, config: Option<String>) -> PyResult<DirResultPy> {
     validate_dir_path(&path)?;
-    let outcome = py.detach(|| core::parse_dir(std::path::Path::new(&path))).map_err(map_err)?;
-    Ok(DirResultPy {
-        chips: outcome.chips,
-        warnings: outcome.warnings,
-        errors: outcome.errors,
-    })
+    let configs = configs_for(config.as_deref())?;
+    let outcome = py
+        .detach(|| core::parse_dir_with(std::path::Path::new(&path), &configs))
+        .map_err(map_err)?;
+    let chips = outcome.chips.into_iter().zip(outcome.matched).map(|(chip, matched)| chip_py(chip, matched.config)).collect();
+    Ok(DirResultPy { chips, warnings: outcome.warnings, errors: outcome.errors })
+}
+
+/// 用户配置目录（放格式配置 .json 的目录）；没设置时为 None，这时只有内置配置
+#[pyfunction]
+fn config_dir() -> Option<String> {
+    core::config_dir().map(|dir| dir.display().to_string())
+}
+
+/// 当前可用的配置：{"dir": 配置目录, "formats": [{name, source, extensions, priority}]（按尝试顺序，source 是 "内置" 或配置文件路径）,
+/// "problems": [有错的配置及原因，这些配置不参与解析]}
+#[pyfunction]
+fn list_formats<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let set = core::load();
+    let dict = PyDict::new(py);
+    dict.set_item("dir", config_dir())?;
+    let formats: Vec<Bound<'py, PyDict>> = set
+        .info()
+        .into_iter()
+        .map(|info| {
+            let item = PyDict::new(py);
+            item.set_item("name", info.name)?;
+            item.set_item("source", info.file.map_or_else(|| "内置".to_string(), |file| file.display().to_string()))?;
+            item.set_item("extensions", info.extensions)?;
+            item.set_item("priority", info.priority)?;
+            Ok(item)
+        })
+        .collect::<PyResult<_>>()?;
+    dict.set_item("formats", formats)?;
+    let problems: Vec<String> = set.problems.iter().map(|notice| notice.text("")).collect();
+    dict.set_item("problems", problems)?;
+    Ok(dict)
 }
 
 /// GUI"复制性能数据"同口径 TSV（Origin/Excel 可直接粘贴）；devices 为有数据的器件列表
@@ -353,12 +418,15 @@ fn ledata_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EmptyDirError", EmptyDirError::type_object(m.py()))?;
     m.add("NoSupportedDataError", NoSupportedDataError::type_object(m.py()))?;
     m.add("InvalidPathError", InvalidPathError::type_object(m.py()))?;
+    m.add("InvalidConfigError", InvalidConfigError::type_object(m.py()))?;
     m.add_class::<ChipPy>()?;
     m.add_class::<DeviceDataPy>()?;
     m.add_class::<SpectrumPointPy>()?;
     m.add_class::<DirResultPy>()?;
     m.add_function(wrap_pyfunction!(parse_file, m)?)?;
     m.add_function(wrap_pyfunction!(parse_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(config_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(list_formats, m)?)?;
     m.add_function(wrap_pyfunction!(performance_csv, m)?)?;
     m.add_function(wrap_pyfunction!(spectra_csv, m)?)?;
     Ok(())

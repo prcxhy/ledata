@@ -1,410 +1,314 @@
-use std::{fs, io::Seek, path::{Path, PathBuf}};
+//! 解析入口：发现数据文件，交给配置化引擎。
+//! 对外行为与文案不变：单文件解析、目录批量解析、三类错误文案。
 
-use calamine::{Data, DataType, Range, Reader, Xlsx, open_workbook};
-use rayon::{iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
-    IntoParallelRefMutIterator, ParallelIterator,
-}, slice::ParallelSlice};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
+use crate::catalog;
+use crate::engine::{self, Attempt, DirEntry, FileContext, Parsed, ParseError};
 use crate::error::CoreError;
-use crate::model::{Chip, DeviceData};
+use crate::format::FormatConfig;
+use crate::model::Chip;
+use crate::status::{self, Notice};
 
-/// 目录批量解析结果；warnings/errors 与 GUI 弹窗/事件的文案逐字一致
+/// 目录批量解析结果；warnings / errors 与 GUI 弹窗、事件的文案逐字一致，
+/// matched / failures 是同一批结果的结构化形式，给诊断用
 #[derive(Debug)]
 pub struct DirOutcome {
     pub chips: Vec<Chip>,
+    /// 与 chips 一一对应：各片子用的配置，以及轮到它之前别的配置各停在哪一步
+    pub matched: Vec<Matched>,
     pub warnings: Vec<String>,
+    /// 与 failures 一一对应的文案
     pub errors: Vec<String>,
+    /// 读不出结果的文件：文件名主干与失败原因（每份配置各停在哪一步）
+    pub failures: Vec<Failure>,
 }
 
-/// 对应 GUI `open_one_file`：单文件解析，先旧格式后新格式回退
+/// 一个读出结果的片子用了哪份配置。`stem` 是文件名主干：片名可能与它不同（取自文件名的一段、目录名），
+/// 或者一个片子由同一个目录的几个文件合成（这时是那个目录的名字，`merged` 是文件数；通常是 1）
+#[derive(Debug)]
+pub struct Matched {
+    pub stem: String,
+    pub config: String,
+    pub attempts: Vec<Attempt>,
+    pub merged: usize,
+}
+
+/// 一个读不出结果的文件
+#[derive(Debug)]
+pub struct Failure {
+    pub stem: String,
+    pub error: ParseError,
+}
+
+/// 单文件解析的结果
+#[derive(Debug)]
+pub struct FileOutcome {
+    pub chip: Chip,
+    /// 提示连成的一句话，没有提示时为 None
+    pub warning: Option<String>,
+    /// 用的配置，以及轮到它之前别的配置各停在哪一步
+    pub matched: Matched,
+}
+
+/// 对应 GUI `open_one_file`：单文件解析，用当前可用的全部配置（内置 + 配置目录）
 pub fn parse_file(path: &Path) -> Result<(Chip, Option<String>), CoreError> {
-    let path_buf = path.to_path_buf();
-    let parent_path = path_buf.parent().unwrap().to_path_buf();
-    let chip_name = path_buf.file_stem().unwrap().to_str().unwrap();
-    // 损坏/非 xlsx 文件走错误通道而非 panic（ISSUES #5）
-    let mut workbook: Xlsx<_> = match open_workbook(&path_buf) {
-        Ok(wb) => wb,
-        Err(_) => return Err(CoreError::UnsupportedFormat { file: chip_name.to_string() }),
-    };
-
-    match extract_device_data_old(chip_name.to_string(), &mut workbook) {
-        Ok(chip_data) => Ok((chip_data, None)),
-        Err(_) => match extract_device_data(chip_name.to_string(), &mut workbook, parent_path) {
-            Ok((chip_data, warning)) => Ok((chip_data, warning)),
-            Err(msg) => Err(CoreError::UnsupportedFormat { file: msg }),
-        },
-    }
+    parse_file_with(path, &catalog::load().configs).map(|outcome| (outcome.chip, outcome.warning))
 }
 
-/// 对应 GUI `open_path`：目录批量解析（事件 emit 由宿主 GUI 层完成）
-pub fn parse_dir(path: &Path) -> Result<DirOutcome, CoreError> {
-    let path_buf = path.to_path_buf();
-    let mut paths = Vec::<PathBuf>::new();
-    for entry in path_buf.read_dir().unwrap() {
-        if let Ok(e) = entry {
-            let file_name = e.file_name().into_string().unwrap();
-            if file_name.ends_with(".xlsx") {
-                paths.push(path_buf.join(file_name));
-            }
-        }
-    }
+/// 用给定的配置解析单个文件
+pub fn parse_file_with(path: &Path, configs: &[FormatConfig]) -> Result<FileOutcome, CoreError> {
+    let file_name = file_name_of(path);
+    let dir = list_dir(parent_of(path)).unwrap_or_default();
+    let ctx = FileContext { path, stem: engine::stem_of(&file_name), file_name, dir: &dir, depth: 0 };
+    engine::parse(&ctx, configs)
+        .map(|parsed| FileOutcome {
+            chip: parsed.chip,
+            warning: parsed.warning,
+            matched: Matched { stem: ctx.stem.clone(), config: parsed.config, attempts: parsed.attempts, merged: 1 },
+        })
+        .map_err(|error| CoreError::from_parse(&ctx.stem, error))
+}
 
-    if paths.len() == 0 {
+/// 对应 GUI `open_path`：目录批量解析，用当前可用的全部配置（事件 emit 由宿主 GUI 层完成）
+pub fn parse_dir(path: &Path) -> Result<DirOutcome, CoreError> {
+    parse_dir_with(path, &catalog::load().configs)
+}
+
+/// 用给定的配置做目录批量解析。文件名落在某份配置 `files.include` 里的都是候选，连子目录一起找的层数由各配置的
+/// `files.depth` 决定。片名取自目录名时，同一个目录（或目录名里取出同一段）的数据文件合成一片
+pub fn parse_dir_with(path: &Path, configs: &[FormatConfig]) -> Result<DirOutcome, CoreError> {
+    let walked = walk(path, configs.iter().map(|config| config.files.depth).max().unwrap_or(0)).ok_or(CoreError::EmptyDir)?;
+    let candidates: Vec<&Found> = walked
+        .files
+        .iter()
+    // 比配置要求的深度更深的文件不交给它（内置配置不进子目录）；写了名字规则的配置，文件名主干、目录名对不上的也不算
+    .filter(|found| configs.iter().any(|config| engine::accepts(config, &found.entry.path, &found.entry.file_name, found.depth)))
+        .collect();
+    if candidates.is_empty() {
         return Err(CoreError::EmptyDir);
     }
 
-    let mut chips = Vec::<Chip>::new();
-    let mut warn_msgs = Vec::<String>::new();
-    let mut error_msgs = Vec::<String>::new();
-
-    let read_results = paths
+    let mut results: Vec<Option<Result<Parsed, ParseError>>> = candidates
         .par_iter()
-        .map(|path| {
-            let chip_name = path.file_stem().unwrap().to_str().unwrap().to_string();
-            // 损坏/非 xlsx 文件计入 errors 而非 panic（ISSUES #5）
-            let mut workbook: Xlsx<_> = match open_workbook(path) {
-                Ok(wb) => wb,
-                Err(_) => return Err(chip_name + " 表格的格式不受支持"),
+        .map(|found| {
+            // 光谱在数据文件自己那个目录里找
+            let ctx = FileContext {
+                path: &found.entry.path,
+                stem: engine::stem_of(&found.entry.file_name),
+                file_name: found.entry.file_name.clone(),
+                dir: &walked.dirs[found.dir],
+                depth: found.depth,
             };
+            Some(engine::parse(&ctx, configs))
+        })
+        .collect();
 
-            match extract_device_data_old(chip_name.to_string(), &mut workbook) {
-                Ok(chip_data) => Ok((chip_data, None)),
-                Err(_) => match extract_device_data(chip_name.to_string(), &mut workbook, path_buf.clone()) {
-                    Ok((chip_data, warning)) => Ok((chip_data, warning)),
-                    Err(msg) => Err(msg + " 表格的格式不受支持")
+    // 被某个芯片当作光谱读过的文件是附属文件：不再当主数据文件，它的解析结果与报错都不要
+    let consumed: HashSet<PathBuf> = results.iter().flatten().flatten().flat_map(|parsed| parsed.spectra_files.iter().cloned()).collect();
+
+    // 片名取自目录名的结果按（配置、目录、片名）归组，保留首次出现的次序
+    let mut groups: Vec<((String, PathBuf, String), Vec<usize>)> = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        if let Some(Ok(parsed)) = result {
+            if let Some(group) = &parsed.group {
+                let key = (parsed.config.clone(), group.dir.clone(), group.name.clone());
+                match groups.iter_mut().find(|(known, _)| *known == key) {
+                    Some((_, members)) => members.push(index),
+                    None => groups.push((key, vec![index])),
                 }
             }
-        })
-        .collect::<Vec<Result<(Chip, Option<String>), String>>>();
-
-    for result in read_results.into_iter() {
-        match result {
-            Ok((chip_data, warning)) => {
-                chips.push(chip_data);
-                if warning.is_some() {
-                    warn_msgs.push(warning.unwrap());
-                }
-            },
-            Err(msg) => error_msgs.push(msg)
         }
-    };
+    }
 
-    if chips.len() == 0 {
+    /// 记一个读出结果的片子；同名的片子数着，最后提示
+    fn record(outcome: &mut DirOutcome, named: &mut Vec<(String, usize)>, chip: Chip, warning: Option<String>, matched: Matched) {
+        match named.iter_mut().find(|(name, _)| *name == chip.name) {
+            Some((_, count)) => *count += 1,
+            None => named.push((chip.name.clone(), 1)),
+        }
+        outcome.chips.push(chip);
+        outcome.matched.push(matched);
+        if let Some(warning) = warning {
+            outcome.warnings.push(warning);
+        }
+    }
+
+    let mut outcome = DirOutcome { chips: Vec::new(), matched: Vec::new(), warnings: Vec::new(), errors: Vec::new(), failures: Vec::new() };
+    let mut named: Vec<(String, usize)> = Vec::new();
+    for (index, found) in candidates.iter().enumerate() {
+        if consumed.contains(&found.entry.path) {
+            results[index].take();
+            continue;
+        }
+        let Some(result) = results[index].take() else { continue };
+        let stem = engine::stem_of(&found.entry.file_name);
+        match result {
+            Ok(parsed) if parsed.group.is_none() => {
+                record(&mut outcome, &mut named, parsed.chip, parsed.warning, Matched { stem, config: parsed.config, attempts: parsed.attempts, merged: 1 });
+            }
+            Ok(parsed) => {
+                let group = parsed.group.as_ref().unwrap();
+                let (dir, name, config) = (group.dir.clone(), group.name.clone(), parsed.config.clone());
+                let members = groups
+                    .iter()
+                    .find(|((known, directory, title), _)| *known == config && *directory == dir && *title == name)
+                    .map(|(_, members)| members.as_slice())
+                    .unwrap_or(&[]);
+                // 只在这个片子的第一个文件处输出；其余成员的器件到这里来合
+                if members[0] != index {
+                    results[index] = Some(Ok(parsed));
+                    continue;
+                }
+                let mut parts = vec![parsed];
+                for other in &members[1..] {
+                    parts.push(results[*other].take().and_then(|result| result.ok()).expect("同组的成员读出过"));
+                }
+                if parts.len() == 1 {
+                    let Parsed { chip, warning, attempts, .. } = parts.pop().unwrap();
+                    record(&mut outcome, &mut named, chip, warning, Matched { stem, config, attempts, merged: 1 });
+                    continue;
+                }
+                // 这几个文件合起来才是"这个片子"：文案里的名字用目录名
+                let stem = dir_stem(&dir);
+                match merge(parts) {
+                    Ok((chip, warning, attempts)) => record(&mut outcome, &mut named, chip, warning, Matched { stem, config, attempts, merged: members.len() }),
+                    Err(error) => {
+                        outcome.errors.push(error.message(&name));
+                        outcome.failures.push(Failure { stem: name, error });
+                    }
+                }
+            }
+            // 报错文案由引擎给：一般是"表格的格式不受支持"，数据本身有问题时括号里说明原因
+            Err(error) => {
+                outcome.errors.push(error.message(&stem));
+                outcome.failures.push(Failure { stem, error });
+            }
+        }
+    }
+    // 不同的片子叫同一个名字：提示一声（片名取自文件名的片子不合并）
+    for (name, count) in named.into_iter().filter(|(_, count)| *count > 1) {
+        outcome.warnings.push(Notice::ChipNameDuplicate { name, count }.text(""));
+    }
+    if outcome.chips.is_empty() {
         return Err(CoreError::NoSupportedData);
     }
-
-    Ok(DirOutcome { chips, warnings: warn_msgs, errors: error_msgs })
+    Ok(outcome)
 }
 
-fn is_empty_data(device_data: &DeviceData) -> bool {
-    return !device_data
-        .u
-        .iter()
-        .zip(device_data.luminance.iter())
-        .any(|(u_val, l_val)| *u_val > 0.0 && *l_val > 0.0);
+/// 目录扫描找到的一个文件：在哪个目录（`dirs` 的序号）、离打开的目录几层
+struct Found {
+    dir: usize,
+    entry: DirEntry,
+    depth: usize,
 }
 
-fn extract_device_data<T>(file_name: String, workbook: &mut Xlsx<T>, path_buf: PathBuf) -> Result<(Chip, Option<String>), String>
-where
-    T: Seek,
-    T: std::io::Read,
-{
-    let sheets = workbook.worksheets();
+/// 打开的目录下各层目录的条目（第 0 个是打开的目录），与找到的文件
+struct Walked {
+    dirs: Vec<Vec<DirEntry>>,
+    files: Vec<Found>,
+}
 
-    if sheets[0].1.height() <= 1 {
-        return Err(file_name);
-    }
-
-    // 文件名不含两个逗号（无关命名的 xlsx）走错误通道而非 panic（ISSUES #5）
-    let parts: Vec<&str> = file_name.split(',').collect();
-    if parts.len() < 3 {
-        return Err(file_name);
-    }
-    let chip_name = parts[2].to_owned();
-
-    let mut spc_file_str = String::new();
-
-    for entry in path_buf.read_dir().unwrap() {
-        if let Ok(e) = entry {
-            let file_name = e.path().file_stem().unwrap().to_owned().into_string().unwrap();
-            if file_name.ends_with(&("VASpectrum,".to_owned() + &chip_name)) {
-                spc_file_str = fs::read_to_string(e.path()).unwrap();
-                break;
-            }
-        }
-    }
-
-    let mut warning: Option<String> = None;
-
-    let is_vis = true;
-
-    let (wavelength_str, spc_data_str) = if spc_file_str.is_empty() {
-        warning = Some(file_name.to_owned() + " 光谱文件缺失");
-        ("", "")
-    } else {
-        spc_file_str.split_once('\n').unwrap()
-    };
-
-    let wavelength = if wavelength_str == "" {
-        Vec::new()
-    } else {
-        wavelength_str.trim().split(',').skip(2).map(|piece| {
-            piece.parse::<f64>().unwrap_or(0.0)
-        }).collect::<Vec<f64>>()
-    };
-
-    let mut number_of_devices: usize = 1;
-
-    for i in 0..sheets[0].1.height() {
-        if sheets[0].1.get_value((i as u32, 0)).unwrap() == &Data::Empty {
-            number_of_devices = number_of_devices + 1;
-        }
-    }
-
-    let u_length = (sheets[0].1.height() - number_of_devices)/number_of_devices;
-
-    let spc_str_vec: Vec<&str> = if !wavelength.is_empty() {
-        let vec: Vec<&str> = spc_data_str.trim().split_whitespace().collect();
-        if vec.len() == number_of_devices * u_length {
-            vec
-        } else {
-            warning = Some(file_name.to_owned() + " 光谱文件不匹配");
-            vec![""; number_of_devices * u_length]
-        }
-    } else {
-        vec![""; number_of_devices * u_length]
-    };
-
-    let mut device_data_vec: Vec<Range<Data>> = Vec::new();
-
-    for i in 0..number_of_devices {
-        let row =
-        (&sheets[0].1).range(
-            ((i*(u_length + 1) + 1) as u32, 0),
-            (((i + 1)*(u_length + 1) - 1) as u32, sheets[0].1.width() as u32));
-        device_data_vec.push(row);
-    }
-
-    let mut have_data = vec![false; 8];
-
-    let devices = device_data_vec
-        .into_par_iter()
-        .zip(spc_str_vec.par_chunks(u_length))
-        .map(|(device_data, spc_rows)| {
-            let mut device = DeviceData::new("init", is_vis, u_length, 0);
-            device.wavelength = if warning.is_none() {
-                if is_vis {
-                    wavelength.as_slice()[115..770].to_vec()
-                } else {
-                    wavelength.clone()
+/// 从 `root` 起往下找 `depth` 层：root 下的文件深度为 0。
+/// 目录条目按系统迭代顺序返回（与旧实现一致），子目录按发现的先后进入；读不出来的子目录跳过
+fn walk(root: &Path, depth: usize) -> Option<Walked> {
+    let mut dirs = vec![list_dir(root)?];
+    let mut files = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(0usize, 0usize)]);
+    while let Some((index, level)) = queue.pop_front() {
+        for entry in dirs[index].clone() {
+            if entry.path.is_dir() {
+                if level < depth {
+                    dirs.push(list_dir(&entry.path).unwrap_or_default());
+                    queue.push_back((dirs.len() - 1, level + 1));
                 }
             } else {
-                Vec::new()
-            };
-
-            device_data.rows().into_iter().enumerate().for_each(|(index, row)| {
-                if index == 0 {
-                    device.name = "S".to_owned() + &row[0].as_string().unwrap().split_off(4) + "@" + &chip_name;
-                }
-                let lumi_or_radi = if is_vis {
-                    row[5].as_f64().unwrap_or(0.0).max(0.0)
-                } else {
-                    row[18].as_f64().unwrap_or(0.0).max(0.0)
-                };
-                let eqe = if lumi_or_radi > 0.0 {
-                    row[6].as_f64().unwrap_or(0.0).max(0.0)
-                } else {
-                    0.0
-                };
-                device.u[index] = row[1].as_f64().unwrap_or(0.0);
-                device.j[index] = row[3].as_f64().unwrap_or(0.0).max(0.0);
-                device.luminance[index] = lumi_or_radi;
-                device.eqe[index] = eqe;
-
-                if warning.is_none() {
-                    let spc_iter = spc_rows[index].split(',').skip(2).map(|piece| {
-                        piece.parse::<f64>().unwrap_or(0.0)
-                    });
-                    device.spectra[index] = if is_vis {
-                        spc_iter.skip(115).take(655).collect::<Vec<f64>>()
-                    } else {
-                        spc_iter.collect::<Vec<f64>>()
-                    };
-                }
-            });
-
-            device
-        }).collect::<Vec<DeviceData>>();
-
-    for device in devices.iter() {
-        let code = device.name[1..=1].parse::<usize>().unwrap();
-        have_data[code - 1] = true;
-    }
-
-    let mut devices_iter = devices.into_iter();
-
-    let devices_filtered = have_data.into_iter().map(|yes| {
-        if yes {
-            let mut device = devices_iter.next().unwrap();
-            device.remove_invalid_voltage();
-            device.calc_summary_data();
-            Some(device)
-        } else {
-            None
+                files.push(Found { dir: index, entry, depth: level });
+            }
         }
-    }).collect::<Vec<Option<DeviceData>>>();
-
-    Ok((Chip {
-        name: chip_name,
-        devices: devices_filtered,
-    }, warning))
+    }
+    Some(Walked { dirs, files })
 }
 
-fn extract_device_data_old<T>(chip_name: String, workbook: &mut Xlsx<T>) -> Result<Chip, String>
-where
-    T: Seek,
-    T: std::io::Read,
-{
-    let sheets = workbook.worksheets();
-    // 主表行数 < 2 时 u_length 会 usize 下溢，走错误通道而非 panic（ISSUES #5）
-    if sheets[0].1.height() < 2 {
-        return Err(chip_name);
-    }
-    let u_length = sheets[0].1.height() - 2;
-    let mut spc_length = 1;
-    for sheet in sheets[1..].iter() {
-        if sheet.1.height() > 0 {
-            spc_length = sheet.1.height() - 1;
-            break;
+/// 同一个目录下几个文件的器件合成一片：按文件路径排序后拼到一起，再入座。
+/// 提示是各文件的提示加上入座时的提示（去重）；文案里的名字用片名
+fn merge(mut parts: Vec<Parsed>) -> Result<(Chip, Option<String>, Vec<Attempt>), ParseError> {
+    parts.sort_by(|a, b| a.group.as_ref().map(|group| &group.path).cmp(&b.group.as_ref().map(|group| &group.path)));
+    let first = parts.first().and_then(|part| part.group.as_ref()).expect("合成的成员都带着目录");
+    let mut drafts = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for part in &parts {
+        let group = part.group.as_ref().expect("合成的成员都带着目录");
+        drafts.extend(group.drafts.iter().cloned());
+        // 只要入座之前的提示：各文件自己入座时的提示对合成的片子不成立
+        if let Some(warning) = &group.warning {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
         }
     }
-
-    if sheets[0].1.width() != 320 && sheets[0].1.width() != 88 {
-        return Err(chip_name);
-    }
-
-    let is_vis = sheets[0].1.width() == 320;
-
-    let data_rows = (&sheets[0].1).rows().skip(2);
-    let column_indecies_vis: [usize; 8] = [0, 40, 80, 120, 160, 200, 240, 280];
-    let column_indecies_ir: [usize; 8] = [0, 11, 22, 33, 44, 55, 66, 77];
-
-    let mut devices: Vec<DeviceData> = sheets[1..]
-        .iter()
-        .map(|(name, _)| {
-            let device_name = name.clone().split_off(4) + "@" + &chip_name;
-            DeviceData::new(&device_name, is_vis, u_length, spc_length)
-        })
-        .collect();
-
-    data_rows.into_iter().enumerate().for_each(|(index, row)| {
-        if is_vis {
-            column_indecies_vis
-                .par_iter()
-                .zip(devices.par_iter_mut())
-                .for_each(|(col, device)| {
-                    let lumi = row[*col + 3].as_f64().unwrap_or(0.0).max(0.0);
-                    let eqe = if lumi > 0.0 {
-                        row[*col + 4].as_f64().unwrap_or(0.0).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    device.u[index] = row[*col].as_f64().unwrap_or(0.0);
-                    device.j[index] = row[*col + 2].as_f64().unwrap_or(0.0).max(0.0);
-                    device.luminance[index] = lumi;
-                    device.eqe[index] = eqe;
-                });
-        } else {
-            column_indecies_ir
-                .par_iter()
-                .zip(devices.par_iter_mut())
-                .for_each(|(col, device)| {
-                    let radi = row[*col + 6].as_f64().unwrap_or(0.0).max(0.0);
-                    let eqe = if radi > 0.0 {
-                        row[*col + 5].as_f64().unwrap_or(0.0).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    device.u[index] = row[*col].as_f64().unwrap_or(0.0);
-                    device.j[index] = row[*col + 7].as_f64().unwrap_or(0.0).max(0.0);
-                    device.luminance[index] = radi;
-                    device.eqe[index] = eqe;
-                });
+    let mut notices = Vec::new();
+    let devices = engine::place(&first.slots, first.empty_filter, &first.name, true, drafts, &mut notices).map_err(ParseError::Data)?;
+    if let Some(text) = status::render(&notices, &first.name) {
+        if !warnings.contains(&text) {
+            warnings.push(text);
         }
-    });
+    }
+    Ok((Chip { name: first.name.clone(), devices }, (!warnings.is_empty()).then(|| warnings.join("；")), parts[0].attempts.clone()))
+}
 
-    let mut devices_filtered: Vec<Option<DeviceData>> = devices
-        .into_par_iter()
-        .map(|mut device| {
-            if is_empty_data(&device) {
-                None
-            } else {
-                device.remove_invalid_voltage();
-                Some(device)
-            }
-        })
-        .collect();
+/// 合成的片子在 `--debug` 里当"文件名"用的：它那个目录的名字
+fn dir_stem(dir: &Path) -> String {
+    dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+}
 
-    devices_filtered
-        .par_iter_mut()
-        .zip(sheets[1..].par_iter())
-        .for_each(|(element, sheet)| {
-            if let Some(device) = element {
-                device.calc_summary_data();
+/// 目录条目按系统迭代顺序返回，不排序（与旧实现一致）
+fn list_dir(dir: &Path) -> Option<Vec<DirEntry>> {
+    Some(std::fs::read_dir(dir).ok()?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let file_name = entry.file_name().into_string().ok()?;
+        Some(DirEntry { path: entry.path(), file_name })
+    }).collect())
+}
 
-                let spectra_rows = sheet.1.rows().skip(1);
+fn file_name_of(path: &Path) -> String {
+    path.file_name().and_then(|n| n.to_str()).map(str::to_string).unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
 
-                spectra_rows
-                    .into_iter()
-                    .enumerate()
-                    .for_each(|(index, data)| {
-                        device.wavelength[index] = data[0].as_f64().unwrap_or(0.0);
-                        device
-                            .spectra
-                            .par_iter_mut()
-                            .zip(data.par_iter().skip(1))
-                            .for_each(|(spc, d)| {
-                                spc[index] = d.as_f64().unwrap_or(0.0);
-                            });
-                    })
-            }
-        });
-
-    Ok(Chip {
-        name: chip_name,
-        devices: devices_filtered,
-    })
+/// 光谱文件在数据文件所在的目录里找；路径没带目录时就是当前目录
+fn parent_of(path: &Path) -> &Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // 新格式的唯一干净 Err 路径：首表 height <= 1（越过旧格式解析器直接测）
-    #[test]
-    fn extract_device_data_errs_on_thin_sheet() {
-        let dir = std::env::temp_dir().join(format!("ledata_core_test_thin_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a,b,c.xlsx");
-        let mut wb = rust_xlsxwriter::Workbook::new();
-        wb.add_worksheet().write(0, 0, "only header").unwrap();
-        wb.save(&path).unwrap();
-        let mut workbook: Xlsx<_> = open_workbook(&path).unwrap();
-        let result = extract_device_data("a,b,c".to_string(), &mut workbook, dir.clone());
-        assert_eq!(result.unwrap_err(), "a,b,c");
-        std::fs::remove_dir_all(&dir).ok();
-    }
+    use crate::status::Stop;
 
     // parse_file 对格式不支持文件的错误文案与原 GUI 逐字一致
     #[test]
     fn unsupported_format_message() {
-        let e = CoreError::UnsupportedFormat { file: "bad".into() };
+        let e = CoreError::UnsupportedFormat { file: "bad".into(), attempts: Vec::new() };
         assert_eq!(e.to_string(), "bad 表格的格式不受支持");
+        // 数据本身有问题：同一句话，括号里说明原因
+        let data = CoreError::from_parse("c1", ParseError::Data(Stop::DuplicateSite { site: 2 }));
+        assert_eq!(data.to_string(), "c1 表格的格式不受支持（器件编号重复：编号 2 出现了不止一次）");
+        assert_eq!(CoreError::from_parse("c1", ParseError::NotApplicable(Vec::new())).to_string(), "c1 表格的格式不受支持");
         assert_eq!(CoreError::EmptyDir.to_string(), "该目录为空");
         assert_eq!(
             CoreError::NoSupportedData.to_string(),
             "该目录下没有找到符合支持格式的数据表格"
         );
+    }
+
+    #[test]
+    fn path_helpers() {
+        assert_eq!(file_name_of(Path::new(r"D:\data\a,b,c.xlsx")), "a,b,c.xlsx");
+        assert_eq!(parent_of(Path::new("a.xlsx")), Path::new("."));
+        assert_eq!(parent_of(Path::new("dir/a.xlsx")), Path::new("dir"));
+        assert_eq!(parent_of(Path::new(r"D:\data\a.xlsx")), Path::new(r"D:\data"));
     }
 }

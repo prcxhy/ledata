@@ -3,6 +3,7 @@
 真实数据不入仓库；路径不可用时相关用例自动跳过（skipif）。
 """
 import json
+import os
 import pathlib
 import subprocess
 
@@ -11,6 +12,12 @@ import pytest
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[3]
 FIXTURE_DIR = PROJECT_ROOT / ".session" / "fixtures"
 RESOLVED_CACHE = FIXTURE_DIR / "resolved.json"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _only_builtin_configs(tmp_path_factory):
+    """走默认入口的用例只用内置配置：不去读开发机上配置目录里的用户配置"""
+    os.environ["LEDATA_CONFIG_DIR"] = str(tmp_path_factory.mktemp("no-user-configs"))
 
 
 def _resolve_lnks() -> dict[str, str]:

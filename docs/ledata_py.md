@@ -1,6 +1,6 @@
 # ledata_py — Agent 向使用文档
 
-`ledata_py` 是 LEData 的 Python 绑定：LED 器件测试数据（xlsx）提取与消费。
+`ledata_py` 是 LEData 的 Python 绑定：LED 器件测试数据提取与消费（xlsx / xls / xlsm / xlsb / ods / txt / tsv，以及配置目录里适配的其他格式）。
 **与 LEData GUI 使用同一份 Rust 核心（ledata-core），数据口径完全一致。**
 
 ## 安装/构建（开发环境）
@@ -24,18 +24,29 @@ chip, warning = lp.parse_file(r"D:\data\20260703 101945,Data,02.xlsx")
 #   warning: str | None，文案与 GUI 弹窗一致（"… 光谱文件缺失 / 光谱文件不匹配"）
 result = lp.parse_dir(r"D:\data")
 result.chips; result.warnings; result.errors
+#   按各份格式配置决定找不找子目录（files.depth；内置格式只看打开的这一层）；
+#   片名取自目录名的格式，同一个目录里的数据文件合成一片
+lp.parse_file(path, config=r"D:\demo.json")   # config：只用这一份配置文件（适配新格式时实测用）
+lp.parse_dir(path, config=...)                 #   文件不存在或不合法 → InvalidConfigError
+
+# —— 配置（内置配置 + 配置目录里的用户配置）——
+lp.config_dir()        # 配置目录（str | None）；环境变量 LEDATA_CONFIG_DIR 可覆盖
+lp.list_formats()      # {"dir": …, "formats": [{name, source, extensions, priority}], "problems": [...]}
+#   formats 按尝试顺序；source 是 "内置" 或配置文件路径；problems 是有错、已忽略的配置
 
 # —— 数据对象 ——
 chip.name                    # "02"
-chip.devices                 # list[DeviceData | None]，固定 8 槽位（GUI 玻片 A-H）
+chip.format                  # 读出这片子的配置名，如 "xpqy-rowblocks"
+chip.devices                 # list[DeviceData | None]；槽位数由格式配置决定（内置格式 8 槽位，GUI 玻片 A-H）
 d = chip.devices[1]          # 空位为 None
 d.name                       # "S2@02"
 d.is_vis                     # 可见光（True）/ 红外（False）
-d.slot                       # 槽位号 0-7
+d.slot                       # 槽位号，从 0 起
 d.u; d.j; d.luminance; d.eqe # np.ndarray[float64]，每次访问都拷贝
-d.wavelength                 # vis 已按 GUI 口径裁剪为 655 点
+d.wavelength                 # 内置新格式按配置的波长窗口为 655 点
 d.spectra                    # 2D (n_u, n_wavelength)，行 = 电压索引
-d.max_j; d.max_lumi; d.max_eqe; d.valid_eqe; d.leak_j
+d.max_j; d.max_lumi; d.max_eqe; d.valid_eqe
+d.leak_j                     # float；没有开压前的点时是 nan（CLI 摘要 JSON 里是 null）
 d.to_json()                  # 全量 JSON，字段与 GUI JSON 契约一致
 d.to_dict(); chip.to_json()
 
@@ -61,7 +72,8 @@ lp.LeDataError
 ├─ lp.UnsupportedFormatError   # "<file> 表格的格式不受支持"
 ├─ lp.EmptyDirError            # "该目录为空"
 ├─ lp.NoSupportedDataError     # "该目录下没有找到符合支持格式的数据表格"
-└─ lp.InvalidPathError         # 路径不存在 / 文件目录类型不符（绑定层前置校验）
+├─ lp.InvalidPathError         # 路径不存在 / 文件目录类型不符（绑定层前置校验）
+└─ lp.InvalidConfigError       # config= 指向的配置文件不存在或不合法
 ```
 
 ## 行为说明
@@ -71,11 +83,21 @@ lp.LeDataError
 - **电压匹配**：器件在各自电压列取 `argmin(|u - V|)`，并列取先出现者。
 - **warning 是忠实行为**：真实样例中光谱行数与扫描点数不符时会得到
   "光谱文件不匹配"，与 GUI 弹窗一致，性能数据不受影响。
-- **边缘数据可能 panic**：core 沿用 GUI 的 `unwrap` 风格（登记 ISSUES #1），
-  传入前自行保证路径存在、文件为受支持格式。
+- **异常状态不 panic**：读不出、对不上的文件都作为错误或提示返回（统一登记在
+  `ledata-core` 的 `status.rs`：停在哪一步、为什么）。目录里个别文件读不出来
+  只进 `errors`，其余文件照常。
+- **配置**：配置目录里有出错的配置不影响解析，问题列在 `list_formats()["problems"]`。
+- **目录解析**：找不找子目录由各份格式配置的 `files.depth` 决定（内置格式只看打开的这一层）；
+  片名取自目录名的格式，同一个目录里的数据文件合成一片。被某份配置当光谱读过的文件
+  （配套的光谱文件，含每个电压一个文件的）是附属文件，不再当成主数据文件去试别的配置。
+- **漏电流**：第一个数据点的亮度就大于 0 的器件没有"开压前"的点，`leak_j` 是 `nan`
+  （CLI 摘要 JSON 里是 `null`，GUI 玻片图上显示品红色）；排序、比较前先滤掉。
 
 ## 相关工具
 
-- CLI：`crates/ledata-cli`（`ledata-cli <path> --voltage --site --full --csv`），
-  输出与 `chip.summary()` 同构，退出码 0/1/2。
+- CLI：`crates/ledata-cli`，输出与 `chip.summary()` 同构（`formats` 与 `chips` 平行，是各片子用的配置名），退出码 0/1/2：
+  `ledata-cli <path> [--voltage V] [--site 1A] [--full] [--csv performance|spectra]`
+  `--format <配置名>` / `--config <配置文件>`（只用一份配置）、`--debug`（stderr：每份配置停在哪一步）、
+  `--list-formats`（配置目录、可用配置、有错的配置）、`--config-dir`。
+- 格式适配：其他测试设备的格式写一份配置放进配置目录即可读取，见技能 `ledata-format-adapt`。
 - 三方对拍（TS↔Rust↔Python 导出口径）：`.venv/Scripts/python tests/golden/run_golden.py`

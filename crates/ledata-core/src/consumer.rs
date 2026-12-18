@@ -62,7 +62,7 @@ pub fn matches_site(device_name: &str, site: &str) -> bool {
     normalize(device_name) == normalize(site)
 }
 
-/// Chip 级：chip 内全部有数据器件各自在各自电压列匹配（8 器件同一目标电压）；
+/// Chip 级：chip 内全部有数据器件各自在各自电压列匹配（各器件同一目标电压）；
 /// site 过滤时仅返回该器件
 pub fn chip_spectra_at(chip: &Chip, voltage: f64, site: Option<&str>) -> Vec<SpectrumPoint> {
     let mut points = Vec::new();

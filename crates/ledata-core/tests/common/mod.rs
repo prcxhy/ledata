@@ -96,35 +96,49 @@ pub struct OldDeviceSpec {
     pub eqe: Vec<f64>,
 }
 
-/// 生成旧格式 xlsx（vis）。empty_device 指定的器件全 0（解析后应为 None）。
+/// 旧格式变体：可见光（320 列，列块宽 40）/ 红外（88 列，列块宽 11）；光谱 sheet 个数可与列块数不同
+pub struct OldVariant {
+    pub infrared: bool,
+    pub sheet_count: usize,
+}
+
+/// 生成旧格式 xlsx（可见光，光谱 sheet 数 = 器件数）。empty_device 指定的器件全 0（解析后应为 None）。
 pub fn write_old_format(dir: &Path, chip: &str, devices: &[OldDeviceSpec], empty_device: Option<usize>) -> PathBuf {
+    write_old_format_ex(dir, chip, devices, empty_device, OldVariant { infrared: false, sheet_count: devices.len() })
+}
+
+pub fn write_old_format_ex(dir: &Path, chip: &str, devices: &[OldDeviceSpec], empty_device: Option<usize>, variant: OldVariant) -> PathBuf {
     let path = dir.join(format!("{chip}.xlsx"));
     let mut wb = rust_xlsxwriter::Workbook::new();
     let ws = wb.add_worksheet();
 
-    // 宽度必须 320：首行写满表头
-    for c in 0..320u16 {
+    // 主表宽度是格式特征：可见光 320 列，红外 88 列。首行写满表头
+    let (width, band_width): (u16, u16) = if variant.infrared { (88, 11) } else { (320, 40) };
+    for c in 0..width {
         ws.write(0, c, "h").unwrap();
     }
     ws.write(1, 0, "u").unwrap();
 
+    // 列块内字段位置：可见光 U/J/亮度/EQE = +0/+2/+3/+4；红外 U/EQE/辐照度/J = +0/+5/+6/+7
+    let (o_j, o_lumi, o_eqe): (u16, u16, u16) = if variant.infrared { (7, 6, 5) } else { (2, 3, 4) };
+
     let l = devices[0].u.len() as u32;
     for (d, dev) in devices.iter().enumerate() {
         let empty = empty_device == Some(d);
-        let base = (d * 40) as u16;
+        let base = (d as u16) * band_width;
         for i in 0..l {
             let row = 2 + i;
             ws.write(row, base, if empty { 0.0 } else { dev.u[i as usize] }).unwrap();
-            ws.write(row, base + 2, if empty { 0.0 } else { dev.j[i as usize] }).unwrap();
-            ws.write(row, base + 3, if empty { 0.0 } else { dev.lumi[i as usize] }).unwrap();
-            ws.write(row, base + 4, if empty { 0.0 } else { dev.eqe[i as usize] }).unwrap();
+            ws.write(row, base + o_j, if empty { 0.0 } else { dev.j[i as usize] }).unwrap();
+            ws.write(row, base + o_lumi, if empty { 0.0 } else { dev.lumi[i as usize] }).unwrap();
+            ws.write(row, base + o_eqe, if empty { 0.0 } else { dev.eqe[i as usize] }).unwrap();
         }
     }
     wb.save(&path).unwrap();
 
-    // 光谱 sheets：SiteA..SiteH
+    // 光谱 sheets：SiteA、SiteB……按 sheet_count 生成（可与列块数不同）
     let spc = 4usize;
-    for (d, _dev) in devices.iter().enumerate() {
+    for d in 0..variant.sheet_count {
         let name = format!("Site{}", char::from(b'A' + d as u8));
         let sheet = wb.add_worksheet();
         sheet.set_name(&name).unwrap();
@@ -143,10 +157,71 @@ pub fn write_old_format(dir: &Path, chip: &str, devices: &[OldDeviceSpec], empty
     path
 }
 
+/// 生成旧格式 xlsx（可见光列位）：光谱 sheet 的名字与数据行数自定，用于触发"名字太短""sheet 比首个光谱 sheet 高"等情况。
+/// `as_text` 为真时数值以文本写入（解析器应按数值读取）。
+pub fn write_old_format_custom(dir: &Path, chip: &str, devices: &[OldDeviceSpec], sheets: &[(&str, usize)], as_text: bool) -> PathBuf {
+    let path = dir.join(format!("{chip}.xlsx"));
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let put = |sheet: &mut rust_xlsxwriter::Worksheet, row: u32, col: u16, value: f64| {
+        if as_text {
+            sheet.write_string(row, col, value.to_string()).unwrap();
+        } else {
+            sheet.write_number(row, col, value).unwrap();
+        }
+    };
+    let ws = wb.add_worksheet();
+    for col in 0..320u16 {
+        ws.write_string(0, col, "h").unwrap();
+    }
+    ws.write_string(1, 0, "u").unwrap();
+    for (d, dev) in devices.iter().enumerate() {
+        let base = (d * 40) as u16;
+        for i in 0..dev.u.len() {
+            let row = (2 + i) as u32;
+            put(ws, row, base, dev.u[i]);
+            put(ws, row, base + 2, dev.j[i]);
+            put(ws, row, base + 3, dev.lumi[i]);
+            put(ws, row, base + 4, dev.eqe[i]);
+        }
+    }
+    let points = devices[0].u.len();
+    for (name, rows) in sheets {
+        let sheet = wb.add_worksheet();
+        sheet.set_name(*name).unwrap();
+        sheet.write_string(0, 0, "wl").unwrap();
+        for w in 0..*rows {
+            let row = (w + 1) as u32;
+            put(sheet, row, 0, 500.0 + w as f64);
+            for v in 0..points {
+                put(sheet, row, 1 + v as u16, w as f64 * 0.1 + v as f64);
+            }
+        }
+    }
+    wb.save(&path).unwrap();
+    path
+}
+
+/// 走默认入口（`parse_file` / `parse_dir`，会读配置目录）的测试不去读开发机上真实的配置目录：
+/// `LEDATA_CONFIG_DIR` 指到一个空目录。多数测试一开始就调用 `unique_temp_dir`，所以放在那里顺手做掉；
+/// 不建临时目录的测试自己调一次
+pub fn isolate_config_dir() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let dir = temp_dir_path("no_user_configs");
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LEDATA_CONFIG_DIR", dir);
+    });
+}
+
 pub fn unique_temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ledata_core_{}_{}_{}", tag, std::process::id(), chrono_suffix()));
+    isolate_config_dir();
+    let dir = temp_dir_path(tag);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn temp_dir_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("ledata_core_{tag}_{}_{}", std::process::id(), chrono_suffix()))
 }
 
 fn chrono_suffix() -> u128 {

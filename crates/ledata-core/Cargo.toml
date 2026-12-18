@@ -1,16 +1,21 @@
 [package]
 name = "ledata-core"
-version = "1.5.0"
+version = "2.0.0"
 description = "LEData 核心数据提取库（GUI / Python / CLI 共用的单一事实源）"
 authors = ["prcxhy"]
 edition = "2021"
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true }
 calamine = { workspace = true }
+csv = { workspace = true }
+encoding_rs = { workspace = true }
 rayon = { workspace = true }
+regex = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+encoding_rs = { workspace = true }
 rust_xlsxwriter = "0.99"
 serde_json = { workspace = true }
