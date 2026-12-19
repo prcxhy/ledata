@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::*;
-use ledata_core::{builtin, parse_dir_with, parse_file_with, CoreError, DirOutcome, FormatConfig};
+use ledata_core::{parse_dir_with, parse_file_with, CoreError, DirOutcome, FormatConfig};
 
 /// 一个文件一个器件：整张表就是一个器件，按列号取字段（所以写了 grid_width）；片名取所在目录；
 /// 打开文件夹时连子目录一起找
@@ -87,16 +87,16 @@ fn depth_decides_how_far_down_to_look() {
     let subdir = root.join("old");
     fs::create_dir_all(&subdir).unwrap();
     write_new_format(&subdir, "c9", &[NewDeviceSpec { site_name: "Site1".into(), u: vec![0.0, 1.0], j: vec![0.0, 0.1], lumi: vec![0.0, 1.0], eqe: vec![0.0, 1.0] }], None);
-    let mut all = builtin::configs().to_vec();
+    let mut all = builtin_configs();
     all.push(config(POINT));
     assert_eq!(names(&parse_dir_with(&root, &all).unwrap()), [["A@d1"]]);
     // 直接打开那一层，内置配置照常读
-    assert_eq!(parse_dir_with(&subdir, builtin::configs()).unwrap().chips.len(), 1);
+    assert_eq!(parse_dir_with(&subdir, &builtin_configs()).unwrap().chips.len(), 1);
     // 内置配置的副本把深度改成 1：电子表格格式也能进子目录
-    let mut deep = builtin::configs()[1].clone();
+    let mut deep = builtin_configs()[1].clone();
     deep.files.depth = 1;
     let mut all = vec![deep, config(POINT)];
-    all.extend(builtin::configs().iter().filter(|config| config.name == "xpqy-columnbands").cloned());
+    all.extend(builtin_configs().into_iter().filter(|config| config.name == "xpqy-columnbands"));
     let outcome = parse_dir_with(&root, &all).unwrap();
     let mut found = outcome.matched.iter().map(|matched| matched.config.as_str()).collect::<Vec<_>>();
     found.sort();

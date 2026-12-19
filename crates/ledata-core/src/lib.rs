@@ -13,7 +13,8 @@ pub mod ops;
 mod reader;
 pub mod status;
 
-pub use catalog::{config_dir, load, load_from, read_config, supported_extensions, FormatInfo, FormatSet};
+pub use builtin::{builtin_dir, set_builtin_dir};
+pub use catalog::{config_backup_dir, config_dir, load, load_from, read_config, supported_extensions, FormatInfo, FormatSet};
 pub use consumer::{
     chip_spectra_at, device_spectrum_at, nearest_voltage_index, matches_site, ChipSummary,
     DeviceSummary, SpectraSummary, SpectrumPoint,

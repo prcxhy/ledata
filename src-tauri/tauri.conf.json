@@ -35,7 +35,8 @@
       "resources/py-interface/*": "py-interface/",
       "resources/cli/*": "cli/",
       "resources/skill/*": "skill/",
-      "resources/skill-format/*": "skill-format/"
+      "resources/skill-format/*": "skill-format/",
+      "resources/builtin-configs/*": "builtin-configs/"
     }
   }
 }
