@@ -19,6 +19,9 @@ from conftest import _fixture_dir  # 复用 .lnk 解析
 
 import ledata_py as lp
 
+# 对拍只用内置配置：不去读开发机上配置目录里的用户配置
+os.environ["LEDATA_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ledata_golden_configs_")
+
 
 def main() -> None:
     d = _fixture_dir("20260703")

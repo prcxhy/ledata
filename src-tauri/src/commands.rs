@@ -1,5 +1,35 @@
 use tauri::{AppHandle, Emitter, EventTarget};
 
+/// 打开对话框里的文件类型：内置配置与配置目录里的配置能打开哪些扩展名，对话框就列出哪些
+#[tauri::command]
+pub fn supported_extensions() -> Vec<String> {
+    ledata_core::supported_extensions()
+}
+
+/// 配置目录与可用配置的情况：前端据此提示"有错的配置已忽略"，并给出格式适配提示词里要写的配置目录。
+/// 文案与 CLI `--list-formats` 同出 `catalog`
+#[tauri::command]
+pub fn format_report() -> serde_json::Value {
+    let set = ledata_core::load();
+    let formats: Vec<serde_json::Value> = set
+        .info()
+        .into_iter()
+        .map(|info| {
+            serde_json::json!({
+                "name": info.name,
+                "priority": info.priority,
+                "extensions": info.extensions,
+                "source": info.file.map_or_else(|| "内置".to_string(), |file| file.display().to_string()),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "dir": ledata_core::config_dir().map(|dir| dir.display().to_string()),
+        "formats": formats,
+        "problems": set.problems.iter().map(|notice| notice.text("")).collect::<Vec<_>>(),
+    })
+}
+
 /// GUI 打开单文件：返回 (JSON, warning)，前端 invoke 契约与重构前完全一致
 #[tauri::command]
 pub fn open_one_file(path: String) -> Result<(String, Option<String>), String> {

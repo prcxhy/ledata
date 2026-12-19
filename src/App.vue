@@ -16,6 +16,7 @@ import IconHelp from "./assets/help.svg?component";
 import IconArrow from "./assets/down.svg?component";
 import IconAgent from "./assets/api.svg?component";
 import IconAbout from "./assets/info.svg?component";
+import IconScan from "./assets/scanning.svg?component";
 import IconUpdate from "./assets/update.svg?component";
 import IconGithub from "./assets/github.svg?component";
 
@@ -36,28 +37,104 @@ interface Toast {
 const toasts = ref<Toast[]>([]);
 let toastSeq = 0;
 
-function showMessage(text: string, type: 'ok' | 'error' | 'warn') {
+function showMessage(text: string, type: 'ok' | 'error' | 'warn', duration = 3000) {
   const id = ++toastSeq;
   toasts.value.push({ id, text, type });
   setTimeout(() => {
     toasts.value = toasts.value.filter(t => t.id !== id);
-  }, 3000);
+  }, duration);
+}
+
+// ---------- Agent 接入 / 格式适配：复制提示词 ----------
+
+// 后端 `format_report` 的返回：配置目录、可用的配置、有错的配置
+interface FormatReport {
+  dir: string | null;
+  formats: { name: string; priority: number; extensions: string[]; source: string }[];
+  problems: string[];
+}
+
+async function resourceRoot() {
+  return (await resourceDir()).replace(/[\\/]+$/, "");
+}
+
+// 提示词里 <LEDATA_CONFIG_DIR> 怎么替换：查得到配置目录就写路径，查不到让 Agent 用 CLI 查询
+function configDirReplacement(dir: string, report: FormatReport) {
+  if (report.dir) {
+    return `"<LEDATA_CONFIG_DIR>" → "${report.dir}"`;
+  }
+  return `"<LEDATA_CONFIG_DIR>" 的实际路径请运行 "${dir}\\cli\\ledata-cli.exe" --config-dir 查询`;
 }
 
 async function copyAgentOnboarding() {
   try {
-    const dir = (await resourceDir()).replace(/[\\/]+$/, "");
-    const skillPath = await join(dir, "skill", "SKILL.md");
+    const dir = await resourceRoot();
+    const report = await invoke<FormatReport>('format_report');
+    const interfaceSkill = await join(dir, "skill", "SKILL.md");
+    const adaptSkill = await join(dir, "skill-format", "SKILL.md");
     const promptText =
-      `我已安装 LEData 桌面应用（LED 器件测试数据工具），它自带面向 Agent 的数据接口技能。请按以下步骤完成接入：\n` +
-      `1. 读取 "${skillPath}"；\n` +
-      `2. 将文件中所有 <LEDATA_INSTALL_DIR> 占位符替换为 "${dir}"；\n` +
-      `3. 将修改后的内容安装为你的技能（保存到你的技能目录，例如 ~/.agents/skills/ledata-python-interface/SKILL.md，或按你所用的技能安装机制处理）；\n` +
-      `4. 安装完成后，我后续提到 LED 数据分析时请优先使用该技能中的接口。`;
+      `我已安装 LEData 桌面应用（LED 器件测试数据工具），它自带两个面向 Agent 的技能：数据接口（ledata-python-interface）和格式适配（ledata-format-adapt）。请按以下步骤完成接入：\n` +
+      `1. 读取 "${interfaceSkill}" 和 "${adaptSkill}"；\n` +
+      `2. 把两个文件里的占位符替换成实际路径："<LEDATA_INSTALL_DIR>" → "${dir}"，${configDirReplacement(dir, report)}；\n` +
+      `3. 把替换后的内容分别安装为你的技能（保存到你的技能目录，例如 ~/.agents/skills/ledata-python-interface/SKILL.md 和 ~/.agents/skills/ledata-format-adapt/SKILL.md，或按你所用的技能安装机制处理）；\n` +
+      `4. 安装完成后请告诉我：你已配备 LEData 的数据接口，并具备了分析和适配器件测试数据文件的能力；第一次使用 LEData 打不开数据、或测试数据格式有变化时，把示例数据文件发给你就可以进行适配；\n` +
+      `5. 之后我提到 LED 数据分析时请优先使用数据接口技能。`;
     await writeText(promptText);
     showMessage("已复制提示词，请粘贴到你的 Agent 对话中完成接入", "ok");
   } catch (e) {
     showMessage(String(e), "error");
+  }
+}
+
+// 只适配文件格式的场景：用户可能没有接入 Agent，所以提示词先让 Agent 确认（没有就安装）格式适配技能
+async function copyFormatAdapt() {
+  try {
+    const dir = await resourceRoot();
+    const report = await invoke<FormatReport>('format_report');
+    const adaptSkill = await join(dir, "skill-format", "SKILL.md");
+    const promptText =
+      `我已安装 LEData 桌面应用（LED 器件测试数据工具）。请先确认你已配备它的"格式适配"技能（ledata-format-adapt）：\n` +
+      `1. 检查你的技能里是否已有 ledata-format-adapt。已有 → 直接做第 4 步；没有 → 继续第 2 步；\n` +
+      `2. 读取 "${adaptSkill}"；\n` +
+      `3. 把文件里的占位符替换成实际路径："<LEDATA_INSTALL_DIR>" → "${dir}"，${configDirReplacement(dir, report)}，然后安装为你的技能（例如 ~/.agents/skills/ledata-format-adapt/SKILL.md，或按你所用的技能安装机制处理）；\n` +
+      `4. 告诉我：你已具备分析和适配器件测试数据文件的能力；第一次使用 LEData 打不开数据、或测试数据格式有变化时，把示例数据文件发给你就可以进行适配。\n` +
+      `\n` +
+      `之后我会把测试设备导出的示例数据文件发给你，请按该技能为它完成格式适配。`;
+    await writeText(promptText);
+    showMessage("已复制提示词，请粘贴到你的 Agent 对话中", "ok");
+  } catch (e) {
+    showMessage(String(e), "error");
+  }
+}
+
+// ---------- 配置目录里有出错的配置时提示 ----------
+
+// 上次提示过的那批问题：同一批不重复弹
+let lastConfigProblems = "";
+
+const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+
+// 配置名、原因里有用户自己写的内容，进 toast（v-html）前转义
+function escapeHtml(text: string) {
+  return text.replace(/[&<>"]/g, c => HTML_ESCAPES[c]);
+}
+
+// 启动时、每次打开数据之后各查一次：修好配置后不用重启，也不再提示
+async function checkConfigProblems() {
+  try {
+    const report = await invoke<FormatReport>('format_report');
+    if (report.problems.length === 0) {
+      lastConfigProblems = "";
+      return;
+    }
+    const problems = report.problems.join("\n");
+    if (problems === lastConfigProblems) return;
+    lastConfigProblems = problems;
+    const lines = report.problems.map(escapeHtml).join("<br>");
+    const where = report.dir ? `<br>（配置目录：${escapeHtml(report.dir)}）` : "";
+    showMessage(`以下格式配置有错，已忽略：<br>${lines}${where}`, "warn", 10000);
+  } catch {
+    // 查不到配置情况不影响打开数据
   }
 }
 
@@ -130,6 +207,9 @@ async function checkForUpdate(force = false) {
 // 当天第一次启动时检测一次（24h 内有缓存则跳过）
 checkForUpdate();
 
+// 启动时看一眼配置目录：有出错的配置就提示
+checkConfigProblems();
+
 function openAbout() {
   showAbout.value = true;
   // 从未成功检测过（如启动时断网）→ 打开时兜底测一次
@@ -159,7 +239,10 @@ const aboutCredits = [
   { group: "功能库", items: [
     { name: "ECharts", url: "https://github.com/apache/echarts" },
     { name: "calamine", url: "https://github.com/tafia/calamine" },
+    { name: "csv", url: "https://github.com/BurntSushi/rust-csv" },
+    { name: "encoding_rs", url: "https://github.com/hsivonen/encoding_rs" },
     { name: "rayon", url: "https://github.com/rayon-rs/rayon" },
+    { name: "regex", url: "https://github.com/rust-lang/regex" },
     { name: "PyO3", url: "https://github.com/PyO3/pyo3" },
     { name: "maturin", url: "https://github.com/PyO3/maturin" },
     { name: "clap", url: "https://github.com/clap-rs/clap" },
@@ -222,7 +305,7 @@ const MappingModeInfo = [
   '提取每个器件的"EQE"数据记录中的最大值进行mapping',
   '在此定义"有效EQE": 在记录的EQE数据中, 排除对应亮度小于该器件最大亮度10%的点后, 剩余EQE数据中的最大值。根据此进行mapping',
   '提取每个器件的"电流密度"数据记录中的最大值进行mapping',
-  "提取每个器件的\"漏电流\"的平均值进行mapping, 漏电流越小则颜色越暗。 但由于代码实现上较难判断开压, 故漏电流选取⚠️可能不准⚠️, 此mapping仅供参考"
+  "提取每个器件的\"漏电流\"的平均值进行mapping, 漏电流越小则颜色越暗。 但由于代码实现上较难判断开压, 故漏电流选取⚠️可能不准⚠️, 此mapping仅供参考。 第一个点亮度就大于0的器件没有开压之前的点, 漏电流为空, 不参与配色（玻片图上显示品红色）"
 ];
 
 const selectionBoxWidth = ref(0);
@@ -236,12 +319,14 @@ const filterMin = ref(0);
 function updateMapping(newIndex: number) {
   let array: number[];
 
-  let getArray = (callback: (device: DeviceData) => number) => {
+  // 当前模式下没有数值的器件（漏电流可能是空值）不参与配色
+  let getArray = (callback: (device: DeviceData) => number | null) => {
     return CHIPS.value.map((chip, ch) => {
       let subArray: number[] = [];
       chip.devices.forEach((device, dv) => {
-        if (device && !dataExclude.value[ch][dv]) {
-          subArray.push(callback(device));
+        let value = device && !dataExclude.value[ch][dv]? callback(device): null;
+        if (value !== null) {
+          subArray.push(value);
         }
       });
       return subArray;
@@ -279,11 +364,13 @@ watch(MappingModeIndex, newIndex => {
 }, {immediate: true});
 
 async function openDataFile() {
+  // 文件类型跟随后端支持的格式（已安装的配置决定），新增格式不必改这里
+  const extensions = await invoke<string[]>('supported_extensions');
   let filePath = await open({
     multiple: false,
     filters: [{
       name: '器件数据',
-      extensions: ['xlsx']
+      extensions
     }]
   });
 
@@ -303,6 +390,8 @@ async function openDataFile() {
         updateMapping(MappingModeIndex.value)
       }).catch(msg => {
         showMessage(msg, 'error');
+      }).finally(() => {
+        checkConfigProblems();
       });
   }
 }
@@ -323,6 +412,8 @@ async function openDataPath() {
         updateMapping(MappingModeIndex.value)
       }).catch(msg => {
         showMessage(msg, 'error');
+      }).finally(() => {
+        checkConfigProblems();
       });
   }
 }
@@ -401,6 +492,9 @@ function excludeAll(chipIndex: number) {
     <p>{{ workingPath }}</p>
     <button @click="copyAgentOnboarding">
       <IconAgent />Agent 接入
+    </button>
+    <button @click="copyFormatAdapt">
+      <IconScan />格式适配
     </button>
     <button @click="openAbout">
       <IconAbout />关于

@@ -200,13 +200,15 @@ fn parse_dir_mixed_formats_and_errors() {
         .collect();
     write_old_format(&dir, "ca", &old_devices, None);
 
-    // 非 xlsx 文件应被忽略
+    // 不在候选扩展名里的文件被忽略
+    std::fs::write(dir.join("notes.pdf"), "ignore me").unwrap();
+    // 数据文件夹里混入的无关 txt：按文本格式尝试，失败后照常报出来（文件夹的洁净由用户负责）
     std::fs::write(dir.join("notes.txt"), "ignore me").unwrap();
 
     let outcome = parse_dir(&dir).unwrap();
     assert_eq!(outcome.chips.len(), 2);
     assert_eq!(outcome.warnings, vec!["20260101 000000,Data,cb 光谱文件缺失".to_string()]);
-    assert!(outcome.errors.is_empty());
+    assert_eq!(outcome.errors, vec!["notes 表格的格式不受支持".to_string()]);
     let names: Vec<&str> = outcome.chips.iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"ca"));
     assert!(names.contains(&"cb"));
@@ -223,12 +225,22 @@ fn parse_dir_empty_dir_errors() {
 }
 
 #[test]
-fn parse_dir_only_non_xlsx_errors_as_empty() {
-    // 忠实行为：目录内没有任何 .xlsx 时即报"该目录为空"
+fn parse_dir_without_candidates_errors_as_empty() {
+    // 忠实行为：目录内没有任何受支持扩展名的文件时即报"该目录为空"
     let dir = unique_temp_dir("dir_nosupp");
-    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    std::fs::write(dir.join("a.bin"), "x").unwrap();
     let err = parse_dir(&dir).unwrap_err();
     assert_eq!(err.to_string(), "该目录为空");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// txt 在候选之列（内置文本格式）：无关的 txt 解析失败，目录里又没有别的数据时报"没有找到"
+#[test]
+fn parse_dir_with_only_unrelated_text_reports_no_supported_data() {
+    let dir = unique_temp_dir("dir_only_txt");
+    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    let err = parse_dir(&dir).unwrap_err();
+    assert_eq!(err.to_string(), "该目录下没有找到符合支持格式的数据表格");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -437,5 +449,89 @@ fn parse_dir_mixed_with_irrelevant_files_reports_errors() {
     assert!(outcome.errors.iter().any(|e| e.starts_with("数据备份")));
     assert!(outcome.errors.iter().any(|e| e.starts_with("broken")));
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- 旧格式语料补充（对照表 §1 的缺口）----------
+
+#[test]
+fn old_format_infrared_variant() {
+    let dir = unique_temp_dir("old_ir");
+    let devices: Vec<OldDeviceSpec> = (0..8)
+        .map(|d| OldDeviceSpec {
+            u: vec![0.0, 1.0, 2.0],
+            j: vec![0.1, 0.2, 0.3].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            lumi: vec![0.0, 10.0, 20.0].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            eqe: vec![0.0, 5.0, 4.0].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+        })
+        .collect();
+    let path = write_old_format_ex(&dir, "oldir", &devices, None, OldVariant { infrared: true, sheet_count: 8 });
+
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert!(warning.is_none());
+    assert_eq!(chip.devices.len(), 8);
+    assert!(chip.devices.iter().all(|d| d.as_ref().map_or(true, |d| !d.is_vis)));
+    let d5 = chip.devices[5].as_ref().unwrap();
+    // 红外：第 6 个列块（起点 55）的辐照度落在 luminance 字段，EQE/J 的列位与可见光不同
+    assert_eq!(d5.name, "F@oldir");
+    assert_eq!(d5.u, vec![0.0, 1.0, 2.0]);
+    assert_eq!(d5.j, vec![0.1 * 6.0, 0.2 * 6.0, 0.3 * 6.0]);
+    assert_eq!(d5.luminance, vec![0.0, 60.0, 120.0]);
+    assert_eq!(d5.eqe, vec![0.0, 30.0, 24.0]);
+    // 光谱 sheet 的组织与可见光相同
+    assert_eq!(d5.wavelength, vec![500.0, 501.0, 502.0, 503.0]);
+    assert_eq!(d5.spectra.len(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn old_format_fewer_spectra_sheets_than_bands() {
+    // 只有 3 个光谱 sheet：器件清单来自 8 个列块。前 3 个器件带光谱，后 5 个光谱为空并给出提示（对照表 D13）
+    let dir = unique_temp_dir("old_few");
+    let devices: Vec<OldDeviceSpec> = (0..8)
+        .map(|d| OldDeviceSpec {
+            u: vec![d as f64, d as f64 + 1.0, d as f64 + 2.0],
+            j: vec![0.5; 3],
+            lumi: vec![0.0, 10.0, 20.0],
+            eqe: vec![0.0, 5.0, 4.0],
+        })
+        .collect();
+    let path = write_old_format_ex(&dir, "few", &devices, None, OldVariant { infrared: false, sheet_count: 3 });
+
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert_eq!(warning.as_deref(), Some("few 光谱数据缺失"));
+    let names: Vec<&str> = chip.devices.iter().map(|d| d.as_ref().unwrap().name.as_str()).collect();
+    assert_eq!(names, ["A@few", "B@few", "C@few", "D@few", "E@few", "F@few", "G@few", "H@few"]);
+    let d2 = chip.devices[2].as_ref().unwrap();
+    assert_eq!(d2.u, vec![2.0, 3.0, 4.0]); // 第 3 个列块
+    assert_eq!(d2.wavelength, vec![500.0, 501.0, 502.0, 503.0]);
+    // 没有光谱 sheet 的器件：性能数据照常，光谱与同芯片其他器件等长、补 0
+    let d7 = chip.devices[7].as_ref().unwrap();
+    assert_eq!(d7.u, vec![7.0, 8.0, 9.0]);
+    assert_eq!(d7.max_lumi, 20.0);
+    assert_eq!(d7.wavelength, vec![0.0; 4]);
+    assert_eq!(d7.spectra.len(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn old_format_more_spectra_sheets_than_bands() {
+    // 10 个光谱 sheet：器件清单只有 8 个列块，多出的 sheet 不产生器件
+    let dir = unique_temp_dir("old_many");
+    let devices: Vec<OldDeviceSpec> = (0..8)
+        .map(|d| OldDeviceSpec {
+            u: vec![0.0, 1.0, 2.0],
+            j: vec![0.1, 0.2, 0.3].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            lumi: vec![0.0, 10.0, 20.0].into_iter().map(|v| v * (d as f64 + 1.0)).collect(),
+            eqe: vec![0.0, 5.0, 4.0],
+        })
+        .collect();
+    let path = write_old_format_ex(&dir, "many", &devices, None, OldVariant { infrared: false, sheet_count: 10 });
+
+    let (chip, warning) = parse_file(&path).unwrap();
+    assert!(warning.is_none());
+    assert_eq!(chip.devices.len(), 8);
+    assert_eq!(chip.devices[7].as_ref().unwrap().name, "H@many");
+    assert!(chip.devices.iter().all(|d| d.is_some()));
     std::fs::remove_dir_all(&dir).ok();
 }

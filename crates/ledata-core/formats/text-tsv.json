@@ -1,0 +1,32 @@
+{
+  "name": "text-tsv",
+  "files": { "include": ["*.txt", "*.tsv"] },
+  "reader": { "kind": "text", "delimiter": "\t", "encoding": "auto", "skip_lines": 2, "comment_prefix": "#", "numbers": { "trim": true } },
+  "match": { "min_rows": 3 },
+  "chip_name": { "source": "file_stem" },
+  "device_kind": "visible",
+  "performance": {
+    "grid": { "select": "by_index", "index": 0 },
+    "layout": { "type": "row_bands", "separator": { "type": "blank_line" } },
+    "record_axis": "along_rows",
+    "header": { "offset": 0, "size": 1 },
+    "data": { "skip_repeated_header": true },
+    "fields": { "locator": "by_header_text", "u": "Voltage", "j": "J", "luminance": "Luminance", "eqe": "EQE" },
+    "transforms": ["clamp_nonneg", "eqe_gated_by_luminance"],
+    "device_name": { "source": "block_first_cell", "strip_prefix": "Device-", "template": "D{text}@{chip}" },
+    "site_number": { "from": "order" }
+  },
+  "spectra": {
+    "container": { "kind": "external_file", "reader": { "kind": "text", "delimiter": ",", "encoding": "auto", "numbers": { "trim": true } } },
+    "locate": { "strategy": "name_pattern", "stem_glob": "{stem}_spc", "extensions": ["csv"] },
+    "axis": "rows_wavelength",
+    "device_split": { "type": "per_column_group", "group_size": "voltage_points" },
+    "coordinate": { "axis_column": 0, "skip_fields": 1, "data_start_row": 1 },
+    "check": {
+      "rows_equal": "devices_times_points",
+      "warnings": { "missing": "光谱文件缺失", "mismatch": "光谱文件不匹配", "unreadable": "光谱文件无法解码" }
+    }
+  },
+  "device_slots": { "count": "derive_blocks", "mapping": "order", "tags": "numbers" },
+  "empty_filter": "filter_no_valid_point"
+}
