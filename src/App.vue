@@ -47,9 +47,11 @@ function showMessage(text: string, type: 'ok' | 'error' | 'warn', duration = 300
 
 // ---------- Agent 接入 / 格式适配：复制提示词 ----------
 
-// 后端 `format_report` 的返回：配置目录、可用的配置、有错的配置
+// 后端 `format_report` 的返回：配置目录、内置配置目录、配置备份目录、可用的配置、有错的配置
 interface FormatReport {
   dir: string | null;
+  builtin_dir: string | null;
+  backup_dir: string | null;
   formats: { name: string; priority: number; extensions: string[]; source: string }[];
   problems: string[];
 }
@@ -66,6 +68,14 @@ function configDirReplacement(dir: string, report: FormatReport) {
   return `"<LEDATA_CONFIG_DIR>" 的实际路径请运行 "${dir}\\cli\\ledata-cli.exe" --config-dir 查询`;
 }
 
+// 提示词里 <LEDATA_CONFIG_BACKUP_DIR>（配置备份目录，用户文档下）怎么替换
+function backupDirReplacement(report: FormatReport) {
+  if (report.backup_dir) {
+    return `"<LEDATA_CONFIG_BACKUP_DIR>" → "${report.backup_dir}"`;
+  }
+  return `"<LEDATA_CONFIG_BACKUP_DIR>" 系统没有给出文档目录，请向我确认一个便于访问的目录`;
+}
+
 async function copyAgentOnboarding() {
   try {
     const dir = await resourceRoot();
@@ -75,9 +85,9 @@ async function copyAgentOnboarding() {
     const promptText =
       `我已安装 LEData 桌面应用（LED 器件测试数据工具），它自带两个面向 Agent 的技能：数据接口（ledata-python-interface）和格式适配（ledata-format-adapt）。请按以下步骤完成接入：\n` +
       `1. 读取 "${interfaceSkill}" 和 "${adaptSkill}"；\n` +
-      `2. 把两个文件里的占位符替换成实际路径："<LEDATA_INSTALL_DIR>" → "${dir}"，${configDirReplacement(dir, report)}；\n` +
+      `2. 把两个文件里的占位符替换成实际路径："<LEDATA_INSTALL_DIR>" → "${dir}"，${configDirReplacement(dir, report)}，${backupDirReplacement(report)}；\n` +
       `3. 把替换后的内容分别安装为你的技能（保存到你的技能目录，例如 ~/.agents/skills/ledata-python-interface/SKILL.md 和 ~/.agents/skills/ledata-format-adapt/SKILL.md，或按你所用的技能安装机制处理）；\n` +
-      `4. 安装完成后请告诉我：你已配备 LEData 的数据接口，并具备了分析和适配器件测试数据文件的能力；第一次使用 LEData 打不开数据、或测试数据格式有变化时，把示例数据文件发给你就可以进行适配；\n` +
+      `4. 安装完成后请告诉我：你已配备 LEData 的数据接口，并具备了分析和适配器件测试数据文件的能力；第一次使用 LEData 打不开数据、或测试数据格式有变化时，把示例数据文件发给你就可以进行适配；我手里有现成的配置文件（.json）时也可以直接发给你安装；\n` +
       `5. 之后我提到 LED 数据分析时请优先使用数据接口技能。`;
     await writeText(promptText);
     showMessage("已复制提示词，请粘贴到你的 Agent 对话中完成接入", "ok");
@@ -96,10 +106,10 @@ async function copyFormatAdapt() {
       `我已安装 LEData 桌面应用（LED 器件测试数据工具）。请先确认你已配备它的"格式适配"技能（ledata-format-adapt）：\n` +
       `1. 检查你的技能里是否已有 ledata-format-adapt。已有 → 直接做第 4 步；没有 → 继续第 2 步；\n` +
       `2. 读取 "${adaptSkill}"；\n` +
-      `3. 把文件里的占位符替换成实际路径："<LEDATA_INSTALL_DIR>" → "${dir}"，${configDirReplacement(dir, report)}，然后安装为你的技能（例如 ~/.agents/skills/ledata-format-adapt/SKILL.md，或按你所用的技能安装机制处理）；\n` +
-      `4. 告诉我：你已具备分析和适配器件测试数据文件的能力；第一次使用 LEData 打不开数据、或测试数据格式有变化时，把示例数据文件发给你就可以进行适配。\n` +
+      `3. 把文件里的占位符替换成实际路径："<LEDATA_INSTALL_DIR>" → "${dir}"，${configDirReplacement(dir, report)}，${backupDirReplacement(report)}，然后安装为你的技能（例如 ~/.agents/skills/ledata-format-adapt/SKILL.md，或按你所用的技能安装机制处理）；\n` +
+      `4. 告诉我：你已具备分析和适配器件测试数据文件的能力；第一次使用 LEData 打不开数据、或测试数据格式有变化时，把示例数据文件发给你就可以进行适配；我手里有现成的配置文件（.json）时也可以直接发给你安装。\n` +
       `\n` +
-      `之后我会把测试设备导出的示例数据文件发给你，请按该技能为它完成格式适配。`;
+      `之后我会把测试设备导出的示例数据文件（或现成的配置文件）发给你，请按该技能处理。`;
     await writeText(promptText);
     showMessage("已复制提示词，请粘贴到你的 Agent 对话中", "ok");
   } catch (e) {
@@ -111,6 +121,8 @@ async function copyFormatAdapt() {
 
 // 上次提示过的那批问题：同一批不重复弹
 let lastConfigProblems = "";
+// 内置配置目录找不到的提示只弹一次；目录找回来了才允许再弹
+let builtinDirMissingWarned = false;
 
 const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 
@@ -123,6 +135,13 @@ function escapeHtml(text: string) {
 async function checkConfigProblems() {
   try {
     const report = await invoke<FormatReport>('format_report');
+    // 安装目录里找不到内置配置：内置的格式都读不了，重新安装才能解决
+    if (report.builtin_dir) {
+      builtinDirMissingWarned = false;
+    } else if (!builtinDirMissingWarned) {
+      builtinDirMissingWarned = true;
+      showMessage("找不到 LEData 的内置配置目录，内置的表格格式暂时无法读取，请重新安装 LEData", "warn", 10000);
+    }
     if (report.problems.length === 0) {
       lastConfigProblems = "";
       return;
@@ -240,6 +259,7 @@ const aboutCredits = [
     { name: "ECharts", url: "https://github.com/apache/echarts" },
     { name: "calamine", url: "https://github.com/tafia/calamine" },
     { name: "csv", url: "https://github.com/BurntSushi/rust-csv" },
+    { name: "dirs", url: "https://github.com/dirs-dev/dirs-rs" },
     { name: "encoding_rs", url: "https://github.com/hsivonen/encoding_rs" },
     { name: "rayon", url: "https://github.com/rayon-rs/rayon" },
     { name: "regex", url: "https://github.com/rust-lang/regex" },

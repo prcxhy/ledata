@@ -1712,7 +1712,12 @@ mod tests {
 
     #[test]
     fn builtin_configs_are_valid_and_resolve_variants() {
-        let configs = crate::builtin::configs();
+        // 内置配置是随安装包走的数据文件：仓库里在 src-tauri/resources/builtin-configs/
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/resources/builtin-configs"));
+        let set = crate::catalog::load_from(Some(dir), None);
+        assert!(set.problems.is_empty(), "{:?}", set.problems);
+        assert_eq!(set.configs.len(), 3);
+        let configs = set.configs;
         assert!(configs.iter().all(|config| config.validate().is_ok()));
         let columnbands = configs.iter().find(|c| c.name == "xpqy-columnbands").unwrap();
         let infrared = columnbands.resolve(&grid(88), None).unwrap();

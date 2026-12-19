@@ -2,8 +2,9 @@ LEData 命令行接口（随应用分发）
 ================================
 
 本目录包含 ledata-cli.exe，与 LEData GUI 使用同一份 Rust 解析核心。
-内置支持 xlsx / xls / xlsm / xlsb / ods 与 txt / tsv；其他测试设备的格式写一份配置
-放进配置目录即可读取（让 Agent 使用随应用分发的 ledata-format-adapt 技能）。
+内置支持 xlsx / xls / xlsm / xlsb / ods 与 txt / tsv（配置在安装目录的 builtin-configs\ 下，只读，
+随安装包更新）；其他测试设备的格式写一份配置放进配置目录即可读取（让 Agent 使用随应用分发的
+ledata-format-adapt 技能）。
 
 常用命令:
 
@@ -16,7 +17,7 @@ LEData 命令行接口（随应用分发）
 
 格式配置:
 
-    ledata-cli.exe --list-formats                     # 配置目录、可用的配置、有错的配置
+    ledata-cli.exe --list-formats                     # 内置配置目录、配置目录、可用的配置、有错的配置
     ledata-cli.exe --config-dir                       # 配置目录
     ledata-cli.exe <...> --format <配置名>             # 只用这一份已安装的配置
     ledata-cli.exe <...> --config <配置文件.json>      # 只用这一份配置文件（适配新格式时实测）
@@ -25,4 +26,4 @@ LEData 命令行接口（随应用分发）
 
 输出 JSON 里 formats 与 chips 平行，是各片子实际用的配置名。
 
-退出码: 0 成功 / 1 数据类失败（--list-formats 发现有错的配置时也是 1）/ 2 用法错误
+退出码: 0 成功 / 1 数据类失败（--list-formats 发现有错的配置、或找不到内置配置目录时也是 1）/ 2 用法错误

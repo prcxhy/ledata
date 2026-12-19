@@ -16,8 +16,10 @@ RESOLVED_CACHE = FIXTURE_DIR / "resolved.json"
 
 @pytest.fixture(scope="session", autouse=True)
 def _only_builtin_configs(tmp_path_factory):
-    """走默认入口的用例只用内置配置：不去读开发机上配置目录里的用户配置"""
+    """走默认入口的用例只用内置配置：内置配置目录指向仓库里的源文件（随安装包进安装目录 builtin-configs\\ 的就是它），
+    不去看模块文件旁边的目录，也不去读开发机上配置目录里的用户配置"""
     os.environ["LEDATA_CONFIG_DIR"] = str(tmp_path_factory.mktemp("no-user-configs"))
+    os.environ["LEDATA_BUILTIN_DIR"] = str(PROJECT_ROOT / "src-tauri" / "resources" / "builtin-configs")
 
 
 def _resolve_lnks() -> dict[str, str]:

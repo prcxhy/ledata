@@ -62,17 +62,22 @@ fn write_new_format_fixture(dir: &Path, chip: &str) -> PathBuf {
     path
 }
 
+/// 仓库里的内置配置（随安装包进安装目录 `builtin-configs\` 的源文件）：测试里让 CLI 到这里找内置配置，
+/// 不看可执行文件旁边的目录
+const BUILTIN_CONFIGS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/resources/builtin-configs");
+
 /// 只用内置配置：不去读开发机上配置目录里的用户配置
 fn cmd() -> Command {
     let mut command = Command::cargo_bin("ledata-cli").unwrap();
     command.env("LEDATA_CONFIG_DIR", unique_temp_dir("no_user_configs"));
+    command.env("LEDATA_BUILTIN_DIR", BUILTIN_CONFIGS_DIR);
     command
 }
 
 /// 配置目录指向指定目录
 fn cmd_with(configs: &Path) -> Command {
     let mut command = Command::cargo_bin("ledata-cli").unwrap();
-    command.env("LEDATA_CONFIG_DIR", configs);
+    command.env("LEDATA_CONFIG_DIR", configs).env("LEDATA_BUILTIN_DIR", BUILTIN_CONFIGS_DIR);
     command
 }
 
@@ -290,6 +295,10 @@ fn config_dir_and_list_formats() {
 
     let output = cmd_with(&configs).arg("--list-formats").assert().success().code(0);
     let text = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+    assert!(text.contains(&format!("内置配置目录：{BUILTIN_CONFIGS_DIR}（只读，随安装包更新）")), "{text}");
+    if cfg!(windows) {
+        assert!(text.contains("配置备份目录："), "{text}");
+    }
     assert!(text.contains(&format!("配置目录：{}（还不存在", configs.display())), "{text}");
     assert!(text.contains("可用配置（按尝试顺序"));
     for name in ["xpqy-columnbands", "xpqy-rowblocks"] {
@@ -311,6 +320,49 @@ fn config_dir_and_list_formats() {
     assert!(position("text-tsv") < position("demo"), "内置配置在前");
     assert!(text.contains("有错的配置（已忽略）："));
     assert!(text.contains("配置文件 broken.json 有错，已忽略：配置 JSON 无法解析"));
+    fs::remove_dir_all(&work).ok();
+}
+
+/// 安装目录的布局：CLI 在 `cli\` 下、内置配置在 `builtin-configs\` 下——不靠环境变量也找得到内置配置；
+/// 找不到时 `--list-formats` 说明情况，退出码 1
+#[test]
+fn builtin_configs_are_found_in_the_install_layout() {
+    let work = unique_temp_dir("install");
+    let cli = work.join("cli");
+    fs::create_dir(&cli).unwrap();
+    let exe = cli.join("ledata-cli.exe");
+    fs::copy(assert_cmd::cargo::cargo_bin("ledata-cli"), &exe).unwrap();
+    let stdout = |assert: assert_cmd::assert::Assert| String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+
+    // 安装目录里还没有内置配置目录：内置的格式用不了，要说得明白
+    let output = Command::new(&exe)
+        .env("LEDATA_CONFIG_DIR", work.join("configs"))
+        .env_remove("LEDATA_BUILTIN_DIR")
+        .arg("--list-formats")
+        .assert()
+        .failure()
+        .code(1);
+    let text = stdout(output);
+    assert!(text.contains("内置配置目录：没有找到"), "{text}");
+    assert!(!text.contains("xpqy-rowblocks"), "{text}");
+
+    // 与安装包相同的布局：`cli\` 的上一级有 `builtin-configs\`
+    let builtin = work.join("builtin-configs");
+    fs::create_dir(&builtin).unwrap();
+    for file in fs::read_dir(BUILTIN_CONFIGS_DIR).unwrap().flatten() {
+        if file.path().extension().is_some_and(|extension| extension == "json") {
+            fs::copy(file.path(), builtin.join(file.file_name())).unwrap();
+        }
+    }
+    let output = Command::new(&exe)
+        .env("LEDATA_CONFIG_DIR", work.join("configs"))
+        .arg("--list-formats")
+        .assert()
+        .success()
+        .code(0);
+    let text = stdout(output);
+    assert!(text.contains(&format!("内置配置目录：{}（只读，随安装包更新）", builtin.display())), "{text}");
+    assert_eq!(listed(&text, "xpqy-rowblocks"), ["xpqy-rowblocks", "priority", "0", "内置", "xlsx", "xls", "xlsm", "xlsb", "ods"]);
     fs::remove_dir_all(&work).ok();
 }
 

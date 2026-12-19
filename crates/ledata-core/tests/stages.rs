@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use common::*;
 use ledata_core::engine::{self, Attempt, DirEntry, FileContext, ParseError, Parsed};
 use ledata_core::format::FormatConfig;
-use ledata_core::{builtin, parse_dir, parse_file, CoreError, Notice, Stage, Stop};
+use ledata_core::{parse_dir, parse_file, CoreError, Notice, Stage, Stop};
 
 /// 新格式样例的文件名主干；与之配套的光谱文件名主干
 const STEM: &str = "20260101 000000,Data,c1";
@@ -96,7 +96,7 @@ fn stop_of(path: &Path, configs: &[FormatConfig]) -> (Stage, String) {
 #[test]
 fn builtin_configs_stop_where_expected() {
     let dir = unique_temp_dir("stages_builtin");
-    let configs = builtin::configs();
+    let configs = &builtin_configs();
     let page = |rows: &[Option<Point>]| new_layout(&dir, STEM, rows);
 
     // 读不出来：两种电子表格配置都停在读取
@@ -153,7 +153,7 @@ fn builtin_configs_stop_where_expected() {
 fn fatal_stop_is_reported_with_its_reason() {
     let dir = unique_temp_dir("stages_fatal");
     let path = new_layout(&dir, STEM, &[Some(("Site1", 0.0)), None, Some(("Site1", 1.0))]);
-    match parse_full(&path, builtin::configs()).unwrap_err() {
+    match parse_full(&path, &builtin_configs()).unwrap_err() {
         ParseError::Data(stop) => assert_eq!(stop, Stop::DuplicateSite { site: 1 }),
         ParseError::NotApplicable(attempts) => panic!("{attempts:?}"),
     }
@@ -270,7 +270,7 @@ fn header_text_is_looked_up_in_the_last_header_row() {
 #[test]
 fn notices_are_enumerable() {
     let dir = unique_temp_dir("stages_notices");
-    let configs = builtin::configs();
+    let configs = &builtin_configs();
     let spectra = dir.join(format!("{SPEC}.csv"));
 
     // 光谱文件缺失 + 编号超出槽位数

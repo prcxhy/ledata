@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::*;
-use ledata_core::{builtin, parse_dir_with, parse_file_with, CoreError, FormatConfig};
+use ledata_core::{parse_dir_with, parse_file_with, CoreError, FormatConfig};
 
 /// 一个文件一个器件：整张表就是那个器件（按列号取字段，所以写了 grid_width）；光谱每个电压点一个文件：
 /// 首行是色度信息，之后每行"波长<TAB>强度"
@@ -355,9 +355,9 @@ fn consumed_files_are_not_tried_in_directory_mode() {
         write_spectrum(&work, &spectrum_name(voltage), voltage, [380.0]);
     }
     // 只有内置配置：数据文件、光谱文件都读不出来
-    assert!(matches!(parse_dir_with(&work, builtin::configs()), Err(CoreError::NoSupportedData)));
+    assert!(matches!(parse_dir_with(&work, &builtin_configs()), Err(CoreError::NoSupportedData)));
     // 加上这份配置：光谱文件被它读过，不再各报一次"格式不受支持"
-    let mut configs = builtin::configs().to_vec();
+    let mut configs = builtin_configs();
     configs.push(config(PER_POINT));
     let outcome = parse_dir_with(&work, &configs).unwrap();
     assert!(outcome.errors.is_empty() && outcome.warnings.is_empty(), "{:?} {:?}", outcome.errors, outcome.warnings);

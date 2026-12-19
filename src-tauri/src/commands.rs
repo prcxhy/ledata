@@ -6,7 +6,7 @@ pub fn supported_extensions() -> Vec<String> {
     ledata_core::supported_extensions()
 }
 
-/// 配置目录与可用配置的情况：前端据此提示"有错的配置已忽略"，并给出格式适配提示词里要写的配置目录。
+/// 配置目录与可用配置的情况：前端据此提示"有错的配置已忽略"，并给出格式适配提示词里要写的配置目录、配置备份目录。
 /// 文案与 CLI `--list-formats` 同出 `catalog`
 #[tauri::command]
 pub fn format_report() -> serde_json::Value {
@@ -19,12 +19,15 @@ pub fn format_report() -> serde_json::Value {
                 "name": info.name,
                 "priority": info.priority,
                 "extensions": info.extensions,
-                "source": info.file.map_or_else(|| "内置".to_string(), |file| file.display().to_string()),
+                "source": if info.builtin { "内置".to_string() } else { info.file.display().to_string() },
             })
         })
         .collect();
     serde_json::json!({
         "dir": ledata_core::config_dir().map(|dir| dir.display().to_string()),
+        // 安装目录里的内置配置目录；找不到时为 null（内置的格式都读不了，前端要提示）
+        "builtin_dir": ledata_core::builtin_dir().map(|dir| dir.display().to_string()),
+        "backup_dir": ledata_core::config_backup_dir().map(|dir| dir.display().to_string()),
         "formats": formats,
         "problems": set.problems.iter().map(|notice| notice.text("")).collect::<Vec<_>>(),
     })

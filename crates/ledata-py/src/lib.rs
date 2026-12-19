@@ -323,10 +323,28 @@ impl DirResultPy {
     }
 }
 
+/// 内置配置在安装目录的 builtin-configs\ 下，扩展模块在它的 py-interface\ 子目录里：python 的可执行文件位置
+/// 说明不了安装目录，按模块文件自己的位置登记。用到配置时才做（import 的那一刻模块的 __file__ 不一定已经就位）
+fn register_builtin_dir(py: Python<'_>) {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let file = py
+            .import("ledata_py")
+            .and_then(|module| module.getattr("__file__"))
+            .and_then(|file| file.extract::<std::path::PathBuf>());
+        if let Ok(file) = file {
+            if let Some(dir) = file.parent().and_then(std::path::Path::parent).map(|install| install.join("builtin-configs")) {
+                core::set_builtin_dir(dir);
+            }
+        }
+    });
+}
+
 /// 这次解析用哪些配置：`config` 给了就只用这一份配置文件（不必已装进配置目录）；
 /// 没给就用当前可用的全部配置（内置 + 配置目录）
-fn configs_for(config: Option<&str>) -> PyResult<Vec<core::FormatConfig>> {
+fn configs_for(py: Python<'_>, config: Option<&str>) -> PyResult<Vec<core::FormatConfig>> {
     let Some(file) = config else {
+        register_builtin_dir(py);
         return Ok(core::load().configs);
     };
     if !std::path::Path::new(file).exists() {
@@ -344,7 +362,7 @@ fn configs_for(config: Option<&str>) -> PyResult<Vec<core::FormatConfig>> {
 #[pyo3(signature = (path, config=None))]
 fn parse_file(py: Python<'_>, path: String, config: Option<String>) -> PyResult<(ChipPy, Option<String>)> {
     validate_file_path(&path)?;
-    let configs = configs_for(config.as_deref())?;
+    let configs = configs_for(py, config.as_deref())?;
     let outcome = py
         .detach(|| core::parse_file_with(std::path::Path::new(&path), &configs))
         .map_err(map_err)?;
@@ -357,7 +375,7 @@ fn parse_file(py: Python<'_>, path: String, config: Option<String>) -> PyResult<
 #[pyo3(signature = (path, config=None))]
 fn parse_dir(py: Python<'_>, path: String, config: Option<String>) -> PyResult<DirResultPy> {
     validate_dir_path(&path)?;
-    let configs = configs_for(config.as_deref())?;
+    let configs = configs_for(py, config.as_deref())?;
     let outcome = py
         .detach(|| core::parse_dir_with(std::path::Path::new(&path), &configs))
         .map_err(map_err)?;
@@ -371,20 +389,24 @@ fn config_dir() -> Option<String> {
     core::config_dir().map(|dir| dir.display().to_string())
 }
 
-/// 当前可用的配置：{"dir": 配置目录, "formats": [{name, source, extensions, priority}]（按尝试顺序，source 是 "内置" 或配置文件路径）,
+/// 当前可用的配置：{"dir": 用户配置目录, "builtin_dir": 内置配置目录（只读，找不到时 None）, "backup_dir": 配置备份目录,
+/// "formats": [{name, source, extensions, priority}]（按尝试顺序，source 是 "内置" 或配置文件路径）,
 /// "problems": [有错的配置及原因，这些配置不参与解析]}
 #[pyfunction]
 fn list_formats<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    register_builtin_dir(py);
     let set = core::load();
     let dict = PyDict::new(py);
     dict.set_item("dir", config_dir())?;
+    dict.set_item("builtin_dir", core::builtin_dir().map(|dir| dir.display().to_string()))?;
+    dict.set_item("backup_dir", core::config_backup_dir().map(|dir| dir.display().to_string()))?;
     let formats: Vec<Bound<'py, PyDict>> = set
         .info()
         .into_iter()
         .map(|info| {
             let item = PyDict::new(py);
             item.set_item("name", info.name)?;
-            item.set_item("source", info.file.map_or_else(|| "内置".to_string(), |file| file.display().to_string()))?;
+            item.set_item("source", if info.builtin { "内置".to_string() } else { info.file.display().to_string() })?;
             item.set_item("extensions", info.extensions)?;
             item.set_item("priority", info.priority)?;
             Ok(item)

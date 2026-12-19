@@ -14,6 +14,11 @@ cd crates/ledata-py && maturin develop --release
 
 更新绑定后必须重新 `maturin develop`（editable 安装会遮蔽手动拷贝的 pyd）。
 
+内置的格式配置是安装目录 `builtin-configs\` 下的数据文件（随安装包分发，运行时读取，只读）。开发环境里
+扩展模块在 site-packages 下、旁边没有这个目录：直接使用 `ledata_py` 前把环境变量 `LEDATA_BUILTIN_DIR`
+指到仓库的 `src-tauri\resources\builtin-configs`（pytest 与三方对拍已自动设置），否则只有配置目录里的
+用户配置可用。`cargo run -p ledata-cli` 同理（`tauri dev` / 构建过 App 之后，`target\debug\` 下有一份）。
+
 ## API 一览
 
 ```python
@@ -31,8 +36,10 @@ lp.parse_dir(path, config=...)                 #   文件不存在或不合法 �
 
 # —— 配置（内置配置 + 配置目录里的用户配置）——
 lp.config_dir()        # 配置目录（str | None）；环境变量 LEDATA_CONFIG_DIR 可覆盖
-lp.list_formats()      # {"dir": …, "formats": [{name, source, extensions, priority}], "problems": [...]}
-#   formats 按尝试顺序；source 是 "内置" 或配置文件路径；problems 是有错、已忽略的配置
+lp.list_formats()      # {"dir": …, "builtin_dir": …, "backup_dir": …, "formats": [{name, source, extensions, priority}], "problems": [...]}
+#   builtin_dir：安装目录下的内置配置目录（只读；找不到时 None，内置格式不可用），环境变量 LEDATA_BUILTIN_DIR 可覆盖
+#   backup_dir：配置备份目录（用户文档下的 LEData\configs；Agent 适配或修改配置后把配置文件复制一份到这里）
+#   formats 按尝试顺序（内置在前）；source 是 "内置" 或配置文件路径；problems 是有错、已忽略的配置
 
 # —— 数据对象 ——
 chip.name                    # "02"
@@ -86,7 +93,7 @@ lp.LeDataError
 - **异常状态不 panic**：读不出、对不上的文件都作为错误或提示返回（统一登记在
   `ledata-core` 的 `status.rs`：停在哪一步、为什么）。目录里个别文件读不出来
   只进 `errors`，其余文件照常。
-- **配置**：配置目录里有出错的配置不影响解析，问题列在 `list_formats()["problems"]`。
+- **配置**：配置目录或内置配置目录里有出错的配置不影响解析，问题列在 `list_formats()["problems"]`。
 - **目录解析**：找不找子目录由各份格式配置的 `files.depth` 决定（内置格式只看打开的这一层）；
   片名取自目录名的格式，同一个目录里的数据文件合成一片。被某份配置当光谱读过的文件
   （配套的光谱文件，含每个电压一个文件的）是附属文件，不再当成主数据文件去试别的配置。
@@ -98,6 +105,7 @@ lp.LeDataError
 - CLI：`crates/ledata-cli`，输出与 `chip.summary()` 同构（`formats` 与 `chips` 平行，是各片子用的配置名），退出码 0/1/2：
   `ledata-cli <path> [--voltage V] [--site 1A] [--full] [--csv performance|spectra]`
   `--format <配置名>` / `--config <配置文件>`（只用一份配置）、`--debug`（stderr：每份配置停在哪一步）、
-  `--list-formats`（配置目录、可用配置、有错的配置）、`--config-dir`。
-- 格式适配：其他测试设备的格式写一份配置放进配置目录即可读取，见技能 `ledata-format-adapt`。
+  `--list-formats`（内置配置目录、配置目录、可用配置、有错的配置）、`--config-dir`。
+- 格式适配：其他测试设备的格式写一份配置放进配置目录即可读取，见技能 `ledata-format-adapt`；
+  同事分享的现成配置文件交给 Agent 安装即可。
 - 三方对拍（TS↔Rust↔Python 导出口径）：`.venv/Scripts/python tests/golden/run_golden.py`
