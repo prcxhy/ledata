@@ -10,7 +10,7 @@ description: 用 ledata_py / ledata-cli 提取与导出 LED 器件测试数据�
 
 - **LEData**：LED 器件测试数据工具，包含桌面可视化 App（Tauri GUI）与 Python/CLI 数据接口，二者使用**同一份 Rust 核心**，数据口径完全一致。
 - **数据来源**：内置支持犀谱光电 XPQY-EQE 测试设备客户端导出的两类格式（xlsx 数据表格，新格式配套 `VASpectrum` 光谱 CSV）、同一电子表格族（xls / xlsm / xlsb / ods）与文本参考格式（txt / tsv）。其他测试设备的格式通过**格式适配**接入。
-- **格式适配**：LEData 读数据靠格式配置（一份 JSON 描述一种表格怎么读），放进配置目录即生效。内置范围之外的设备数据、或格式变了，由 Agent 分析样例、写配置、用 CLI 实测并安装——这是另一个技能 `ledata-format-adapt`，与安装包一起提供。
+- **格式适配**：LEData 读数据靠格式配置（一份 JSON 描述一种表格怎么读）。内置的几种随安装包放在安装目录的 `builtin-configs\`（只读）；自己适配的放进配置目录即生效，配置文件可以分享给同学直接装上。内置范围之外的设备数据、或格式变了，由 Agent 分析样例、写配置、用 CLI 实测并安装——这是另一个技能 `ledata-format-adapt`，与安装包一起提供。
 - **用户**：LED/OLED 研究人员，做器件表征数据分析，常用 Origin/Excel 与科研绘图工具。
 - **一句话**：用户加载一批测试文件后，可以看器件点分布性能图（Mapping）、画电流密度-电压/亮度-电压/EQE-亮度曲线、按电压查看发光光谱、把曲线数据导出成 Origin 可直接粘贴的表格。
 
@@ -84,7 +84,7 @@ summary = chip.summary()                # 五指标 + n_points/u_min/u_max，无
 chip.format                             # 读出这片子的配置名（如 "xpqy-rowblocks"）
 ```
 
-- `parse_file(path, config=配置文件路径)` / `parse_dir(path, config=…)`：只用这一份配置文件解析（适配新格式时实测用）；`lp.config_dir()`、`lp.list_formats()` 查配置目录与可用的配置。
+- `parse_file(path, config=配置文件路径)` / `parse_dir(path, config=…)`：只用这一份配置文件解析（适配新格式时实测用）；`lp.config_dir()` 查配置目录，`lp.list_formats()` 查配置目录、内置配置目录与可用的配置。
 - `parse_dir` 找不找子目录由各份格式配置决定（内置格式只看打开的这一层）；片名取自目录名的格式，同一个目录里的数据文件合成一片。
 - 不要直接 `chip.to_json()` 或访问 `d.spectra`（全量矩阵很大，吃上下文）；摘要不够用时再按需取数。
 
@@ -118,11 +118,11 @@ ledata-cli <path> --csv performance      # GUI 同口径 TSV 到 stdout
 ledata-cli <path> --format <配置名>       # 只用这一份已安装的配置
 ledata-cli <path> --config <配置文件>     # 只用这一份配置文件（适配新格式时实测）
 ledata-cli <path> --debug                # stderr：读不出来时每份配置停在哪一步
-ledata-cli --list-formats                # 配置目录、可用配置、有错的配置
+ledata-cli --list-formats                # 内置配置目录、配置目录、可用配置、有错的配置
 ledata-cli --config-dir                  # 配置目录
 ```
 
-退出码：0 成功 / 1 数据类失败 / 2 用法错误。输出里与 `chips` 平行的 `formats` 是每个片子实际用的配置名；配置目录里有出错的配置时在 stderr 提示一次。
+退出码：0 成功 / 1 数据类失败（`--list-formats` 发现有错的配置、或找不到内置配置目录时也是 1）/ 2 用法错误。输出里与 `chips` 平行的 `formats` 是每个片子实际用的配置名；配置目录里有出错的配置时在 stderr 提示一次。
 
 ## 注意
 
@@ -143,7 +143,7 @@ ledata-cli --config-dir                  # 配置目录
    - 文件是 0 字节、明显损坏（请用户重新导出）；
    - 其实不是数据文件：说明文档、临时文件，或被当成主文件的光谱附属文件（移走再试）；
    - 同一批里别的文件正常——那就是个别文件的问题，不是格式不支持。
-2. **查配置**：`lp.list_formats()["problems"]`（CLI `--list-formats`）——配置目录里有没有加载失败的配置。
+2. **查配置**：`lp.list_formats()["problems"]`（CLI `--list-formats`）——配置目录、内置配置目录里有没有加载失败的配置。
 3. **询问用户**：都排除了，就问——这是新的数据格式、或第一次用 LEData 读这台设备的数据吗？
    需要的话把示例数据文件发来，我用格式适配技能来适配。**用户同意后再开始，不自作主张写配置。**
 4. **没装格式适配技能**：请用户点 App 里的"格式适配"按钮，按复制出的提示词安装。

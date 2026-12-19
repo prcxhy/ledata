@@ -1,4 +1,4 @@
-//! 配置目录（`.session/PLAN-P2-CONFIG-AI.md` 第 4 节）：内置配置之外，从配置目录加载用户配置。
+//! 配置清单（`.session/PLAN-P2-CONFIG-AI.md` 第 4 节）：安装目录里的内置配置 + 配置目录里的用户配置。
 //! 这里的几个测试都要改进程的 `LEDATA_CONFIG_DIR`，所以轮流做（环境变量是全局的）。
 
 mod common;
@@ -68,13 +68,17 @@ fn sample(dir: &Path, stem: &str, devices: &[&str]) -> PathBuf {
 
 /// 内置行块配置的副本：换了名字和器件名模板，`priority` 自定
 fn mine(priority: i32) -> String {
-    include_str!("../formats/xpqy-rowblocks.json")
+    include_str!("../../../src-tauri/resources/builtin-configs/20-xpqy-rowblocks.json")
         .replace("\"name\": \"xpqy-rowblocks\",", &format!("\"name\": \"mine\",\n  \"priority\": {priority},"))
         .replace("\"template\": \"S{text}@{chip}\"", "\"template\": \"X{text}@{chip}\"")
 }
 
 fn names_of(path: &Path) -> Vec<String> {
     parse_file(path).unwrap().0.devices.iter().flatten().map(|device| device.name.clone()).collect()
+}
+
+fn config_names(set: &ledata_core::FormatSet) -> Vec<&str> {
+    set.configs.iter().map(|config| config.name.as_str()).collect()
 }
 
 /// 配置目录里的配置，不带任何参数就能用；打开对话框的文件类型、清单也跟着变
@@ -103,8 +107,10 @@ fn user_configs_are_used_by_the_default_entry_points() {
     assert_eq!(catalog::config_dir().as_deref(), Some(configs.as_path()));
     let info = set.info();
     assert_eq!(info.iter().map(|info| info.name.as_str()).collect::<Vec<_>>(), ["xpqy-columnbands", "xpqy-rowblocks", "text-tsv", "demo", "wide"]);
-    assert_eq!(info[3].file.as_deref(), Some(configs.join("demo.json").as_path()));
-    assert!(info[0].file.is_none(), "内置配置没有文件");
+    assert_eq!(info[3].file, configs.join("demo.json"));
+    assert!(!info[3].builtin, "配置目录里的配置");
+    assert_eq!(info[0].file, Path::new(BUILTIN_CONFIGS_DIR).join("10-xpqy-columnbands.json"), "内置配置注明来自哪个文件");
+    assert!(info[..3].iter().all(|info| info.builtin), "排在前面的三份是内置配置");
     assert_eq!(info[4].extensions, ["dat"]);
     assert_eq!(supported_extensions(), ["xlsx", "xls", "xlsm", "xlsb", "ods", "txt", "tsv", "dat"]);
     fs::remove_dir_all(&work).ok();
@@ -198,8 +204,15 @@ fn no_config_dir_means_builtins_only() {
     let set = catalog::load();
     assert_eq!(set.configs.len(), 3);
     assert!(set.problems.is_empty());
-    assert!(set.files.iter().all(Option::is_none));
-    assert_eq!(catalog::load_from(None).configs.len(), 3);
+    assert_eq!(set.builtins, 3);
+    let file_names = |set: &ledata_core::FormatSet| {
+        set.files.iter().map(|file| file.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(file_names(&set), ["10-xpqy-columnbands.json", "20-xpqy-rowblocks.json", "30-text-tsv.json"]);
+    assert!(set.info().iter().all(|info| info.builtin));
+    // 内置配置目录也没有：一份配置都没有，也不算错
+    let none = catalog::load_from(None, None);
+    assert!(none.configs.is_empty() && none.problems.is_empty());
 
     // 目录里有、但不是 .json 的文件不算配置；扩展名不分大小写
     let configs = work.join("configs");
@@ -208,6 +221,61 @@ fn no_config_dir_means_builtins_only() {
     fs::write(configs.join("readme.txt"), DEMO).unwrap();
     fs::write(configs.join("demo.JSON"), DEMO).unwrap();
     assert_eq!(catalog::load().configs.len(), 4);
+    fs::remove_dir_all(&work).ok();
+}
+
+/// 内置配置是安装目录里的数据文件：按文件名升序读（文件名开头的数字就是尝试顺序），排在用户配置前面；
+/// 内置配置目录没有、或者不是目录，就只有用户配置，不算错
+#[test]
+fn builtin_configs_are_data_files_in_their_dir() {
+    let work = unique_temp_dir("builtin_dir");
+    let builtin = work.join("builtin-configs");
+    let user = work.join("configs");
+    fs::create_dir(&user).unwrap();
+    fs::write(user.join("mine.json"), mine(0)).unwrap();
+
+    // 内置配置目录还不存在、或者是个文件：只有用户配置
+    for missing in [work.join("missing"), user.join("mine.json")] {
+        let set = catalog::load_from(Some(&missing), Some(&user));
+        assert_eq!(config_names(&set), ["mine"]);
+        assert_eq!(set.builtins, 0);
+        assert!(set.problems.is_empty(), "{:?}", set.problems);
+    }
+    let set = catalog::load_from(None, Some(&user));
+    assert_eq!(config_names(&set), ["mine"]);
+
+    // 文件名开头的数字决定先后，与配置里的 name 无关；不是 .json 的文件不算配置；每份配置都记着来自哪个文件
+    fs::create_dir(&builtin).unwrap();
+    fs::write(builtin.join("20-second.json"), DEMO.replace("\"demo\"", "\"second\"")).unwrap();
+    fs::write(builtin.join("10-first.json"), DEMO.replace("\"demo\"", "\"first\"")).unwrap();
+    fs::write(builtin.join("notes.txt"), "不是配置").unwrap();
+    let set = catalog::load_from(Some(&builtin), Some(&user));
+    assert_eq!(config_names(&set), ["first", "second", "mine"]);
+    assert_eq!(set.builtins, 2);
+    assert_eq!(set.files, [builtin.join("10-first.json"), builtin.join("20-second.json"), user.join("mine.json")]);
+    let info = set.info();
+    assert_eq!(info.iter().map(|info| info.builtin).collect::<Vec<_>>(), [true, true, false]);
+    assert_eq!(info[2].file, user.join("mine.json"));
+
+    // 内置配置之间重名：文件名靠后的那份不采用，提示里写完整路径；用户配置与内置配置重名：用户配置不采用
+    fs::write(builtin.join("30-first-again.json"), DEMO.replace("\"demo\"", "\"first\"")).unwrap();
+    fs::write(builtin.join("40-broken.json"), "{ 这不是 JSON").unwrap();
+    fs::write(user.join("z_first.json"), DEMO.replace("\"demo\"", "\"first\"")).unwrap();
+    let set = catalog::load_from(Some(&builtin), Some(&user));
+    assert_eq!(config_names(&set), ["first", "second", "mine"]);
+    let problems: Vec<(String, String)> = set
+        .problems
+        .iter()
+        .map(|notice| match notice {
+            Notice::ConfigInvalid { file, reason } => (file.clone(), reason.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(problems[0], (builtin.join("30-first-again.json").display().to_string(), "配置名 \"first\" 与另一份内置配置重名".into()));
+    assert!(problems[1].0.ends_with("40-broken.json") && problems[1].1.starts_with("配置 JSON 无法解析"), "{problems:?}");
+    assert_eq!(problems[2], ("z_first.json".into(), "配置名 \"first\" 与内置配置重名".into()));
+    let first_again = builtin.join("30-first-again.json").display().to_string();
+    assert_eq!(set.problems[0].text(""), format!("配置文件 {first_again} 有错，已忽略：配置名 \"first\" 与另一份内置配置重名"));
     fs::remove_dir_all(&work).ok();
 }
 

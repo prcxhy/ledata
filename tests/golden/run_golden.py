@@ -19,8 +19,9 @@ from conftest import _fixture_dir  # 复用 .lnk 解析
 
 import ledata_py as lp
 
-# 对拍只用内置配置：不去读开发机上配置目录里的用户配置
+# 对拍只用内置配置：内置配置目录指向仓库里的源文件，不去读开发机上配置目录里的用户配置
 os.environ["LEDATA_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ledata_golden_configs_")
+os.environ["LEDATA_BUILTIN_DIR"] = str(ROOT / "src-tauri" / "resources" / "builtin-configs")
 
 
 def main() -> None:

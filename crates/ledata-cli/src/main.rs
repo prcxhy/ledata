@@ -16,7 +16,7 @@ use serde_json::{json, Value};
     name = "ledata-cli",
     version,
     about = "LED 器件测试数据提取（xlsx / xls / xlsm / xlsb / ods / txt / tsv，以及配置目录里适配的其他格式），与 LEData GUI 同一解析核心",
-    after_help = "退出码: 0 成功 / 1 数据类失败（--list-formats 发现有错的配置时也是 1）/ 2 用法错误"
+    after_help = "退出码: 0 成功 / 1 数据类失败（--list-formats 发现有错的配置、或找不到内置配置目录时也是 1）/ 2 用法错误"
 )]
 struct Args {
     /// 数据文件或目录（自动识别，等价 GUI"打开文件/打开文件夹"）。省略时需要 --list-formats、--config-dir，或只校验 --config
@@ -35,7 +35,7 @@ struct Args {
     #[arg(long)]
     debug: bool,
 
-    /// 列出配置目录、可用的配置、有错的配置
+    /// 列出内置配置目录、配置目录、可用的配置、有错的配置
     #[arg(long)]
     list_formats: bool,
 
@@ -121,24 +121,40 @@ fn pad(text: &str, width: usize) -> String {
 
 fn list_formats() -> ExitCode {
     let set = ledata_core::load();
+    // 内置配置目录找不到是个安装问题：内置的格式都读不了，要让人看得见
+    let mut broken = false;
+    match ledata_core::builtin_dir() {
+        Some(dir) => println!("内置配置目录：{}（只读，随安装包更新）", dir.display()),
+        None => {
+            println!("内置配置目录：没有找到（内置的格式不可用；请重新安装 LEData，或用环境变量 LEDATA_BUILTIN_DIR 指定）");
+            broken = true;
+        }
+    }
     match ledata_core::config_dir() {
         Some(dir) if dir.is_dir() => println!("配置目录：{}", dir.display()),
         Some(dir) => println!("配置目录：{}（还不存在；把配置 .json 文件放进去就生效，不用重启 App）", dir.display()),
         None => println!("配置目录：未设置（只有内置配置）"),
     }
+    if let Some(dir) = ledata_core::config_backup_dir() {
+        println!("配置备份目录：{}", dir.display());
+    }
     println!("可用配置（按尝试顺序，priority 大的在前）：");
     for info in set.info() {
-        let origin = info.file.map_or_else(|| "内置".to_string(), |file| {
-            file.file_name().map_or_else(|| file.display().to_string(), |name| name.to_string_lossy().into_owned())
-        });
+        let origin = if info.builtin {
+            "内置".to_string()
+        } else {
+            info.file.file_name().map_or_else(|| info.file.display().to_string(), |name| name.to_string_lossy().into_owned())
+        };
         println!("  {} priority {} {} {}", pad(&info.name, 18), pad(&info.priority.to_string(), 3), pad(&origin, 10), info.extensions.join(" "));
     }
-    if set.problems.is_empty() {
+    if set.problems.is_empty() && !broken {
         ExitCode::SUCCESS
     } else {
-        println!("有错的配置（已忽略）：");
-        for notice in &set.problems {
-            println!("  {}", notice.text(""));
+        if !set.problems.is_empty() {
+            println!("有错的配置（已忽略）：");
+            for notice in &set.problems {
+                println!("  {}", notice.text(""));
+            }
         }
         ExitCode::from(1)
     }
@@ -146,6 +162,11 @@ fn list_formats() -> ExitCode {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+
+    // 内置配置在安装目录的 builtin-configs\ 下，CLI 在安装目录的 cli\ 子目录里
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().and_then(Path::parent).map(|install| install.join("builtin-configs"))) {
+        ledata_core::set_builtin_dir(dir);
+    }
 
     if args.config_dir {
         return match ledata_core::config_dir() {

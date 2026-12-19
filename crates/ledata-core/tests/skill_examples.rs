@@ -1,7 +1,7 @@
 //! 技能文档与代码不脱节（`.session/PLAN-P2-CONFIG-AI.md` 第 8.3 节）。
 //! 读 `.agents/skills/ledata-format-adapt/SKILL.md`，核对：
 //! - 标 `json` 的代码块是完整配置，必须通过校验；前面标了 `<!-- invalid -->` 的是反例，必须校验失败；
-//! - 内置配置的示例与 `formats/` 下的文件逐字相同；
+//! - 内置配置的示例与 `src-tauri/resources/builtin-configs/` 下的文件逐字相同；
 //! - 起步示例真能读出文档里说的结果；
 //! - "报错对照"覆盖 `status.rs` 里登记的每一个步骤、每一种状态；配置加载失败的原因与 `catalog.rs` 的文案一致。
 //! 以后加了状态、改了内置配置、加了示例而忘了同步文档，这里会红。
@@ -184,17 +184,18 @@ fn complete_examples_are_valid_configs() {
     assert!(valid >= 3, "完整示例太少");
 }
 
-/// 技能里抄的三份内置配置与 `formats/` 下的文件逐字相同
+/// 技能里抄的三份内置配置与 `src-tauri/resources/builtin-configs/` 下的文件逐字相同
 #[test]
 fn builtin_examples_match_the_files() {
     let files = [
-        ("xpqy-columnbands", include_str!("../formats/xpqy-columnbands.json")),
-        ("xpqy-rowblocks", include_str!("../formats/xpqy-rowblocks.json")),
-        ("text-tsv", include_str!("../formats/text-tsv.json")),
+        ("xpqy-columnbands", include_str!("../../../src-tauri/resources/builtin-configs/10-xpqy-columnbands.json")),
+        ("xpqy-rowblocks", include_str!("../../../src-tauri/resources/builtin-configs/20-xpqy-rowblocks.json")),
+        ("text-tsv", include_str!("../../../src-tauri/resources/builtin-configs/30-text-tsv.json")),
     ];
     for (name, file) in files {
         let block = blocks(SKILL).into_iter().find(|block| block.lang == "json" && block.heading.contains(name)).unwrap_or_else(|| panic!("技能里没有 {name} 的示例"));
-        assert_eq!(block.text.trim(), file.trim(), "{name} 的示例与 formats/{name}.json 不一致");
+        // 检出时换行符可能是 CRLF（技能里的代码块取出来时已归一成 LF）
+        assert_eq!(block.text.trim(), file.replace("\r\n", "\n").trim(), "{name} 的示例与 builtin-configs 里它的配置文件不一致");
     }
 }
 

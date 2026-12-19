@@ -1,10 +1,14 @@
 """ledata_py 的配置目录接口：config_dir / list_formats / config= 参数 / InvalidConfigError / chip.format。
 
-conftest 的自动 fixture 已把 LEDATA_CONFIG_DIR 指到一个空目录（只有内置配置）；
+conftest 的自动 fixture 已把 LEDATA_CONFIG_DIR 指到一个空目录、LEDATA_BUILTIN_DIR 指到仓库里的内置配置（只有内置配置）；
 需要用户配置的用例用 monkeypatch 把它改到自己的目录。
 """
 import json
 import os
+import pathlib
+import shutil
+import subprocess
+import sys
 
 import openpyxl
 import pytest
@@ -60,12 +64,24 @@ def names_of(chip):
     return [d.name for d in chip.devices if d is not None]
 
 
+def extension_file():
+    """已安装的扩展模块文件：maturin develop 的可编辑安装下 ledata_py 是个包，.pyd 在包里"""
+    package_init = pathlib.Path(lp.__file__)
+    if package_init.name != "__init__.py":
+        return package_init
+    (pyd,) = package_init.parent.glob("*.pyd")
+    return pyd
+
+
 def test_config_dir_and_list_formats(tmp_path, monkeypatch):
     # conftest 已指到一个空目录：只有内置配置，没有问题
     assert lp.config_dir() == os.environ["LEDATA_CONFIG_DIR"]
     report = lp.list_formats()
-    assert set(report) == {"dir", "formats", "problems"}
+    assert set(report) == {"dir", "builtin_dir", "backup_dir", "formats", "problems"}
     assert report["dir"] == lp.config_dir()
+    assert report["builtin_dir"] and pathlib.Path(report["builtin_dir"]).is_dir()
+    # 配置备份目录：用户文档下的 LEData\configs
+    assert report["backup_dir"] is None or pathlib.Path(report["backup_dir"]).parts[-2:] == ("LEData", "configs")
     assert report["problems"] == []
     assert [f["name"] for f in report["formats"]] == BUILTINS
     assert report["formats"][0] == {
@@ -84,6 +100,40 @@ def test_config_dir_and_list_formats(tmp_path, monkeypatch):
     }
     assert len(report["problems"]) == 1
     assert report["problems"][0].startswith("配置文件 broken.json 有错，已忽略：配置 JSON 无法解析")
+
+
+def test_builtin_configs_found_from_the_module_location(tmp_path):
+    """安装目录的布局：扩展在 py-interface\\ 下、内置配置在 builtin-configs\\ 下。
+    把扩展模块复制成这样的布局，在子进程里 import：不靠环境变量，按模块文件的位置找得到内置配置；
+    旁边没有内置配置目录时 builtin_dir 为 None、一份内置配置都没有"""
+    source = pathlib.Path(os.environ["LEDATA_BUILTIN_DIR"])
+    pyd = extension_file()
+    install = tmp_path / "install"
+    (install / "py-interface").mkdir(parents=True)
+    shutil.copytree(source, install / "builtin-configs")
+    shutil.copy(pyd, install / "py-interface" / pyd.name)
+    lonely = tmp_path / "lonely"
+    lonely.mkdir()
+    shutil.copy(pyd, lonely / pyd.name)
+
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import ledata_py; "
+        "r = ledata_py.list_formats(); print(r['builtin_dir']); print(r['dir']); print([f['name'] for f in r['formats']])"
+    )
+    env = {key: value for key, value in os.environ.items() if key != "LEDATA_BUILTIN_DIR"}
+    env["LEDATA_CONFIG_DIR"] = str(tmp_path / "configs")
+
+    def listing(module_dir):
+        out = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", code, str(module_dir)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        assert out.returncode == 0, out.stderr
+        return out.stdout.splitlines()
+
+    builtin = tmp_path / "install" / "builtin-configs"
+    assert listing(tmp_path / "install" / "py-interface") == [str(builtin), str(tmp_path / "configs"), str(BUILTINS)]
+    assert listing(lonely) == ["None", str(tmp_path / "configs"), "[]"]
 
 
 def test_user_config_is_used_by_default_and_chip_names_the_format(tmp_path, monkeypatch):
